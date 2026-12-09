@@ -144,20 +144,14 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
                     FluidStack extractMatcher = settings.getMatcher();
 
-                    int toextract = settings.getRate();
-
+                    int rate = settings.getRate();
                     Integer count = settings.getMinmax();
-                    if (count != null) {
-                        int amount = countFluid(handler, extractMatcher);
-                        int canextract = amount-count;
-                        if (canextract <= 0) {
-                            continue;
-                        }
-                        toextract = Math.min(toextract, canextract);
-                    }
 
                     if (extractMatcher != null) {
-                        transferFluid(context, handler, extractMatcher, toextract);
+                        int toextract = limitByMinmax(handler, extractMatcher, count, rate);
+                        if (toextract > 0) {
+                            transferFluid(context, handler, extractMatcher, toextract);
+                        }
                         continue;
                     }
 
@@ -166,13 +160,22 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                     // Try every distinct drainable fluid, starting at a rotating index so none is starved.
                     List<FluidStack> candidates = collectDrainableFluids(handler);
                     if (candidates.isEmpty()) {
-                        transferFluid(context, handler, null, toextract);
+                        // Legacy path: min/max counts every fluid together (null matcher).
+                        int toextract = limitByMinmax(handler, null, count, rate);
+                        if (toextract > 0) {
+                            transferFluid(context, handler, null, toextract);
+                        }
                         continue;
                     }
                     int n = candidates.size();
                     int start = Math.floorMod(fluidRotation.getOrDefault(consumer, 0), n);
                     for (int k = 0; k < n; k++) {
                         int idx = (start + k) % n;
+                        // Min/max without a filter applies to each fluid separately.
+                        int toextract = limitByMinmax(handler, candidates.get(idx), count, rate);
+                        if (toextract <= 0) {
+                            continue;
+                        }
                         if (transferFluid(context, handler, candidates.get(idx), toextract)) {
                             fluidRotation.put(consumer, idx + 1);
                             break;
@@ -182,6 +185,15 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
             }
         }
 
+    }
+
+    /** Amount an extractor may take of {@code fluid} (null = all fluids together) so the source keeps {@code minmax}. */
+    private int limitByMinmax(IFluidHandler handler, @Nullable FluidStack fluid, @Nullable Integer minmax, int rate) {
+        if (minmax == null) {
+            return rate;
+        }
+        int canextract = countFluid(handler, fluid) - minmax;
+        return canextract <= 0 ? 0 : Math.min(rate, canextract);
     }
 
     /**
@@ -317,7 +329,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
                         Integer count = settings.getMinmax();
                         if (count != null) {
-                            int a = countFluid(handler, settings.getMatcher());
+                            // Without a filter, min/max applies to the fluid being inserted, not to the total.
+                            int a = countFluid(handler, settings.getMatcher() != null ? settings.getMatcher() : stack);
                             int caninsert = count-a;
                             if (caninsert <= 0) {
                                 continue;
@@ -383,7 +396,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
             Integer count = settings.getMinmax();
             if (count != null) {
-                int a = countFluid(handler, settings.getMatcher());
+                // Without a filter, min/max applies to the fluid being inserted, not to the total.
+                int a = countFluid(handler, settings.getMatcher() != null ? settings.getMatcher() : stack);
                 int caninsert = count-a;
                 if (caninsert <= 0) {
                     continue;
