@@ -15,6 +15,7 @@ import mcjty.xnet.api.keys.ConsumerId;
 import mcjty.xnet.api.keys.SidedConsumer;
 import mcjty.xnet.compat.RFToolsSupport;
 import mcjty.xnet.apiimpl.items.inventory.GtItemPipeHandler;
+import mcjty.xnet.apiimpl.items.inventory.InsertDebugStats;
 import mcjty.xnet.apiimpl.items.inventory.InventoryHandler;
 import mcjty.xnet.apiimpl.items.inventory.InventoryHandlerRegistry;
 import mcjty.xnet.apiimpl.items.inventory.StorageDrawersHandler;
@@ -81,16 +82,9 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     public static final AtomicLong GT_PIPE_SIMULATES = new AtomicLong();
     public static final AtomicLong NORMAL_SIMULATES = new AtomicLong();
     public static final AtomicLong DRAWER_SKIP_HITS = new AtomicLong();
-    // Diagnostics: top drawer targets by simulate count
-    public static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong> DRAWER_TARGET_COUNTS = new java.util.concurrent.ConcurrentHashMap<>();
-    // Diagnostics: GT pipe insert simulates per pipe position (pipes that feed drawers)
-    public static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong> GT_PIPE_TARGET_COUNTS = new java.util.concurrent.ConcurrentHashMap<>();
-    // Diagnostics: GT pipe insert simulates per (pipe position | item registry name:meta)
-    public static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong> GT_PIPE_ITEM_COUNTS = new java.util.concurrent.ConcurrentHashMap<>();
-    private static final int MAX_TARGET_TRACKING = 256;
-    // Per-position / per-item tallies above build String keys on every simulate (BlockPos.toString()
-    // showed up as ~35% of the server thread in a spark profile). Off unless -Dxnet.cacheDebug=true.
-    public static final boolean CACHE_DEBUG = Boolean.getBoolean("xnet.cacheDebug");
+    // Per-destination / per-item diagnostics live in InsertDebugStats (off by default,
+    // -Dxnet.cacheDebug=true or /xnetpipestats start). They replace the old String-keyed
+    // DRAWER_TARGET_COUNTS / GT_PIPE_TARGET_COUNTS / GT_PIPE_ITEM_COUNTS maps.
     public static final AtomicLong DRAWER_SKIP_MISSES = new AtomicLong();
     // Diagnostics: empty drawer fallthrough to virtual slot 0 (kept here for existing scripts)
     public static final AtomicLong EMPTY_DRAWER_FALLTHROUGH = StorageDrawersHandler.EMPTY_DRAWER_FALLTHROUGH;
@@ -357,6 +351,9 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                         if (until != null) {
                             if (now < until) {
                                 CACHE_SKIPS.incrementAndGet();
+                                if (InsertDebugStats.enabled) {
+                                    recordSkip(context, world, consumer, stack, InsertDebugStats.Kind.SKIP_NEGATIVE);
+                                }
                                 continue;
                             }
                             blocked.remove(key);
@@ -424,6 +421,10 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                             InventoryHandler inventory = resolved.inventory;
                             if (!inventory.canAccept(handler, stack)) {
                                 DRAWER_SKIP_HITS.incrementAndGet();
+                                if (InsertDebugStats.enabled) {
+                                    InsertDebugStats.record(world.provider.getDimension(), pos, inventory.getId(), stack,
+                                            InsertDebugStats.Kind.SKIP_PRECHECK);
+                                }
                                 if (NEGATIVE_CACHE) {
                                     negativeCache.computeIfAbsent(consumer, k -> new HashMap<>()).put(key.frozen(), now + NEGATIVE_CACHE_TTL);
                                 }
@@ -431,8 +432,15 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                             } else {
                                 DRAWER_SKIP_MISSES.incrementAndGet();
                             }
-                            countSimulate(inventory, pos, stack);
+                            countSimulate(inventory);
                             remaining = inventory.insert(handler, stack, true);
+                            if (InsertDebugStats.enabled) {
+                                InsertDebugStats.Kind kind = inventory != GtItemPipeHandler.INSTANCE
+                                        ? InsertDebugStats.Kind.SIM_OTHER
+                                        : GtItemPipeHandler.lastInsertWasNative()
+                                        ? InsertDebugStats.Kind.SIM_GT_NATIVE : InsertDebugStats.Kind.SIM_ROUTE_TABLE;
+                                InsertDebugStats.record(world.provider.getDimension(), pos, inventory.getId(), stack, kind);
+                            }
                         } else {
                             continue;
                         }
@@ -700,35 +708,27 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         return null;
     }
 
-    /** Diagnostics per destination handler type (same counters as before the handler registry). */
-    private static void countSimulate(InventoryHandler inventory, BlockPos pos, ItemStack stack) {
-        String id = inventory.getId();
-        if (GtItemPipeHandler.ID.equals(id)) {
+    /** Cheap per-handler-type counters (always on). */
+    private static void countSimulate(InventoryHandler inventory) {
+        if (inventory == GtItemPipeHandler.INSTANCE) {
             GT_PIPE_SIMULATES.incrementAndGet();
-            if (!CACHE_DEBUG) {
-                return;
-            }
-            // Per-pipe tally: which GT pipes get the most insert simulates.
-            if (GT_PIPE_TARGET_COUNTS.size() < MAX_TARGET_TRACKING || GT_PIPE_TARGET_COUNTS.containsKey(pos.toString())) {
-                GT_PIPE_TARGET_COUNTS.computeIfAbsent(pos.toString(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
-            }
-            // Per (pipe, item) tally: separates "filter too wide" from "extractor tries many items".
-            String pairKey = pos.toString() + "|" + stack.getItem().getRegistryName() + ":" + stack.getMetadata();
-            if (GT_PIPE_ITEM_COUNTS.size() < MAX_TARGET_TRACKING * 4 || GT_PIPE_ITEM_COUNTS.containsKey(pairKey)) {
-                GT_PIPE_ITEM_COUNTS.computeIfAbsent(pairKey, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
-            }
-        } else if (StorageDrawersHandler.ID.equals(id)) {
+        } else if (inventory == StorageDrawersHandler.INSTANCE) {
             DRAWER_SIMULATES.incrementAndGet();
-            if (!CACHE_DEBUG) {
-                return;
-            }
-            // Track top drawer targets
-            if (DRAWER_TARGET_COUNTS.size() < MAX_TARGET_TRACKING || DRAWER_TARGET_COUNTS.containsKey(pos.toString())) {
-                DRAWER_TARGET_COUNTS.computeIfAbsent(pos.toString(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
-            }
         } else {
             NORMAL_SIMULATES.incrementAndGet();
         }
+    }
+
+    /** Debug only: record a negative-cache skip against the consumer's destination. */
+    private void recordSkip(IControllerContext context, World world, SidedConsumer consumer, ItemStack stack,
+                            InsertDebugStats.Kind kind) {
+        BlockPos consumerPos = getCachedConsumerPos(context, consumer.getConsumerId());
+        if (consumerPos == null) {
+            return;
+        }
+        CachedHandler cached = handlerCache.get(consumer);
+        String id = cached != null && cached.inventory != null ? cached.inventory.getId() : null;
+        InsertDebugStats.record(world.provider.getDimension(), consumerPos.offset(consumer.getSide()), id, stack, kind);
     }
 
     @Nullable

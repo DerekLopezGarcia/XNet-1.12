@@ -99,8 +99,12 @@ public final class GtItemPipeHandler implements InventoryHandler {
         return -1;
     }
 
-    /** True if the last {@link #insert} call on this thread went through GT's own code. */
-    static boolean lastInsertWasNative;
+    /** Whether the last {@link #insert} went through GT's own code (server thread only; diagnostics). */
+    private static boolean lastNative;
+
+    public static boolean lastInsertWasNative() {
+        return lastNative;
+    }
 
     @Nonnull
     @Override
@@ -111,20 +115,20 @@ public final class GtItemPipeHandler implements InventoryHandler {
                 try {
                     ItemStack remaining = table.insert(handler, stack, simulate);
                     FAST_CALLS.incrementAndGet();
-                    lastInsertWasNative = false;
+                    lastNative = false;
                     return remaining;
                 } catch (GtRouteTable.InsertFailure failure) {
                     onError(failure.getCause());
                     if (!simulate && failure.remaining.getCount() != stack.getCount()) {
                         // Part of a real insert may already have happened: never insert it twice.
-                        lastInsertWasNative = false;
+                        lastNative = false;
                         return failure.remaining;
                     }
                 }
             }
         }
         GT_CALLS.incrementAndGet();
-        lastInsertWasNative = true;
+        lastNative = true;
         return ItemHandlerHelper.insertItem(handler, stack, simulate);
     }
 
