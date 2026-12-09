@@ -87,6 +87,9 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     // Diagnostics: GT pipe insert simulates per (pipe position | item registry name:meta)
     public static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong> GT_PIPE_ITEM_COUNTS = new java.util.concurrent.ConcurrentHashMap<>();
     private static final int MAX_TARGET_TRACKING = 256;
+    // Per-position / per-item tallies above build String keys on every simulate (BlockPos.toString()
+    // showed up as ~35% of the server thread in a spark profile). Off unless -Dxnet.cacheDebug=true.
+    public static final boolean CACHE_DEBUG = Boolean.getBoolean("xnet.cacheDebug");
     public static final AtomicLong DRAWER_SKIP_MISSES = new AtomicLong();
     // Diagnostics: empty drawer fallthrough to virtual slot 0 (kept here for existing scripts)
     public static final AtomicLong EMPTY_DRAWER_FALLTHROUGH = StorageDrawersHandler.EMPTY_DRAWER_FALLTHROUGH;
@@ -701,6 +704,9 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         String id = inventory.getId();
         if (GtItemPipeHandler.ID.equals(id)) {
             GT_PIPE_SIMULATES.incrementAndGet();
+            if (!CACHE_DEBUG) {
+                return;
+            }
             // Per-pipe tally: which GT pipes get the most insert simulates.
             if (GT_PIPE_TARGET_COUNTS.size() < MAX_TARGET_TRACKING || GT_PIPE_TARGET_COUNTS.containsKey(pos.toString())) {
                 GT_PIPE_TARGET_COUNTS.computeIfAbsent(pos.toString(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
@@ -712,6 +718,9 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             }
         } else if (StorageDrawersHandler.ID.equals(id)) {
             DRAWER_SIMULATES.incrementAndGet();
+            if (!CACHE_DEBUG) {
+                return;
+            }
             // Track top drawer targets
             if (DRAWER_TARGET_COUNTS.size() < MAX_TARGET_TRACKING || DRAWER_TARGET_COUNTS.containsKey(pos.toString())) {
                 DRAWER_TARGET_COUNTS.computeIfAbsent(pos.toString(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
