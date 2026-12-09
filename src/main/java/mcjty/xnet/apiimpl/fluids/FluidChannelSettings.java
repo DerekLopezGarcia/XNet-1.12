@@ -57,7 +57,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     private static final int NEGATIVE_CACHE_TTL = 20;
     private final Map<SidedConsumer, Map<FluidKey, Long>> negativeCache = new HashMap<>();
 
-    private static final long HANDLER_CACHE_TTL_NS = 5_000_000_000L;
+    // World ticks instead of System.nanoTime(), as for items: 100 ticks = the former 5 s.
+    private static final long HANDLER_CACHE_TTL = 100;
     private final Map<SidedConsumer, CachedFluidHandler> handlerCache = new HashMap<>();
     private final Map<mcjty.xnet.api.keys.ConsumerId, BlockPos> consumerPosCache = new HashMap<>();
     // Transient: next fluid index to try first for unfiltered extractors on multi-fluid handlers.
@@ -230,10 +231,15 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
         return true;
     }
 
+    private final List<FluidStack> drainableScratch = new ArrayList<>();
+
     /** Distinct (fluid + NBT) contents of every tank that reports it can be drained. */
     @Nonnull
-    private static List<FluidStack> collectDrainableFluids(@Nonnull IFluidHandler handler) {
-        List<FluidStack> result = new ArrayList<>();
+    private List<FluidStack> collectDrainableFluids(@Nonnull IFluidHandler handler) {
+        // Reused between calls (server thread only); the caller is done with the previous
+        // result before asking again. Only used when the extractor has no filter.
+        List<FluidStack> result = drainableScratch;
+        result.clear();
         IFluidTankProperties[] props = handler.getTankProperties();
         if (props == null) {
             return result;
@@ -291,7 +297,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
             FluidConnectorSettings settings = entry.getValue();
 
             FLUID_CONSUMER_CHECKS.incrementAndGet();
-            if (settings.getMatcher() == null || settings.getMatcher().equals(stack)) {
+            FluidStack consumerMatcher = settings.getMatcher();
+            if (consumerMatcher == null || consumerMatcher.equals(stack)) {
                 if (NEGATIVE_CACHE) {
                     if (key == null) {
                         key = new FluidKey(stack);
@@ -330,7 +337,7 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                         Integer count = settings.getMinmax();
                         if (count != null) {
                             // Without a filter, min/max applies to the fluid being inserted, not to the total.
-                            int a = countFluid(handler, settings.getMatcher() != null ? settings.getMatcher() : stack);
+                            int a = countFluid(handler, consumerMatcher != null ? consumerMatcher : stack);
                             int caninsert = count-a;
                             if (caninsert <= 0) {
                                 continue;
@@ -397,7 +404,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
             Integer count = settings.getMinmax();
             if (count != null) {
                 // Without a filter, min/max applies to the fluid being inserted, not to the total.
-                int a = countFluid(handler, settings.getMatcher() != null ? settings.getMatcher() : stack);
+                FluidStack consumerMatcher = settings.getMatcher();
+                int a = countFluid(handler, consumerMatcher != null ? consumerMatcher : stack);
                 int caninsert = count-a;
                 if (caninsert <= 0) {
                     continue;
@@ -502,9 +510,10 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
     @Nullable
     private IFluidHandler resolveFluidHandler(World world, SidedConsumer consumer, BlockPos targetPos, EnumFacing facing) {
-        long now = System.nanoTime();
+        long now = world.getTotalWorldTime();
         CachedFluidHandler cached = handlerCache.get(consumer);
-        if (cached != null && now < cached.expires && cached.side == facing
+        if (cached != null && mcjty.xnet.apiimpl.items.inventory.TickClock.isLive(now, cached.expires, HANDLER_CACHE_TTL)
+                && cached.side == facing
                 && cached.te != null && !cached.te.isInvalid() && cached.te.getWorld() == world
                 && cached.handler != null) {
             FLUID_HANDLER_CACHE_HITS.incrementAndGet();
@@ -518,7 +527,7 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
         }
         IFluidHandler handler = getFluidHandlerAt(te, facing);
         if (handler != null) {
-            handlerCache.put(consumer, new CachedFluidHandler(te, handler, facing, now + HANDLER_CACHE_TTL_NS));
+            handlerCache.put(consumer, new CachedFluidHandler(te, handler, facing, now + HANDLER_CACHE_TTL));
         } else {
             handlerCache.remove(consumer);
         }

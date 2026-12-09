@@ -144,14 +144,20 @@ public class FluidConnectorSettings extends AbstractConnectorSettings {
         }
     }
 
+    // getMatcher() runs for every consumer on every simulate: convert the filter once per
+    // filter instance (update/read replace the ItemStack, so identity marks a change).
+    @Nullable private ItemStack matcherFor = null;
+    @Nullable private FluidStack matcher = null;
+
+    /** Fluid of the filter, or null. Shared instance: callers must not modify it. */
     @Nullable
     public FluidStack getMatcher() {
-        // @todo optimize/cache this?
-        if (!filter.isEmpty()) {
-            return FluidTools.convertBucketToFluid(filter);
-        } else {
-            return null;
+        ItemStack f = filter;
+        if (f != matcherFor) {
+            matcher = f.isEmpty() ? null : FluidTools.convertBucketToFluid(f);
+            matcherFor = f;
         }
+        return matcher;
     }
 
 
