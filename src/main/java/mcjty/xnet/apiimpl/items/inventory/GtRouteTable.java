@@ -130,6 +130,26 @@ final class GtRouteTable {
         return sb.append(']').toString();
     }
 
+    /** Pipe covers whose own state decides what passes: item filters and shutters. */
+    private static final ClassValue<Boolean> PIPE_GATE = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+                String n = c.getSimpleName();
+                if (n.contains("Filter") || n.contains("Shutter")) {
+                    return Boolean.TRUE;
+                }
+            }
+            return Boolean.FALSE;
+        }
+    };
+    private static final class GateMatcher {
+        boolean matches(Object o) {
+            return o != null && PIPE_GATE.get(o.getClass());
+        }
+    }
+    private static final GateMatcher PIPE_GATE_COVER = new GateMatcher();
+
     private static long unknown(FpReason r) {
         FP_REASONS[r.ordinal()].incrementAndGet();
         return Fingerprints.UNKNOWN;
@@ -147,11 +167,12 @@ final class GtRouteTable {
             if (e.dest == null) {
                 continue;
             }
-            if (e.pipeCover != null) {
+            // Covers: a robot arm (keep exact, supply) or a conveyor decides from the
+            // destination's contents, which the fingerprint already hashes; their own settings
+            // are configuration, bounded by the negative cache's maximum age. Filter and shutter
+            // covers on the pipe gate items on their own state, so those stay excluded.
+            if (e.pipeCover != null && PIPE_GATE_COVER.matches(e.pipeCover)) {
                 return unknown(FpReason.PIPE_COVER);
-            }
-            if (e.tileCover != null) {
-                return unknown(FpReason.TILE_COVER);
             }
             InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
             if (inv instanceof GtItemPipeHandler) {
