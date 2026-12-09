@@ -466,6 +466,9 @@ public final class DrawerSlotCache {
 
     public static void clearCache() {
         CACHE.clear();
+        // The negative cache must go too: after a channel change an item stayed blocked for
+        // up to NEG_CACHE_TTL_NS (5 s) even though the channel had been rebuilt.
+        NEG_CACHE.clear();
     }
 
     public static String stats() {
