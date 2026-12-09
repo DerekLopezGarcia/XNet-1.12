@@ -421,7 +421,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                             if (!inventory.canAccept(handler, stack)) {
                                 DRAWER_SKIP_HITS.incrementAndGet();
                                 if (NEGATIVE_CACHE) {
-                                    negativeCache.computeIfAbsent(consumer, k -> new HashMap<>()).put(key, now + NEGATIVE_CACHE_TTL);
+                                    negativeCache.computeIfAbsent(consumer, k -> new HashMap<>()).put(key.frozen(), now + NEGATIVE_CACHE_TTL);
                                 }
                                 continue;
                             } else {
@@ -452,7 +452,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                         }
                     } else if (NEGATIVE_CACHE) {
                         // The whole stack was rejected: skip this consumer for a few ticks.
-                        negativeCache.computeIfAbsent(consumer, k -> new HashMap<>()).put(key, now + NEGATIVE_CACHE_TTL);
+                        negativeCache.computeIfAbsent(consumer, k -> new HashMap<>()).put(key.frozen(), now + NEGATIVE_CACHE_TTL);
                     }
                 }
             }
@@ -780,13 +780,30 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         }
     }
 
+    /**
+     * Item + meta + NBT. Without the NBT, rejecting one variant of an item (a damaged tool,
+     * a filled cell...) blocked every other variant of it for NEGATIVE_CACHE_TTL ticks.
+     * Lookups use the stack's tag as is; {@link #frozen()} copies it before it is stored.
+     */
     private static final class ItemKey {
         private final Item item;
         private final int meta;
+        @Nullable
+        private final NBTTagCompound tag;
 
         private ItemKey(ItemStack stack) {
-            this.item = stack.getItem();
-            this.meta = stack.getMetadata();
+            this(stack.getItem(), stack.getMetadata(), stack.getTagCompound());
+        }
+
+        private ItemKey(Item item, int meta, @Nullable NBTTagCompound tag) {
+            this.item = item;
+            this.meta = meta;
+            this.tag = tag;
+        }
+
+        /** A copy safe to keep in a map even if the original stack's NBT changes later. */
+        private ItemKey frozen() {
+            return tag == null ? this : new ItemKey(item, meta, tag.copy());
         }
 
         @Override
@@ -798,14 +815,14 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                 return false;
             }
             ItemKey other = (ItemKey) o;
-            return meta == other.meta && item == other.item;
+            return meta == other.meta && item == other.item && Objects.equals(tag, other.tag);
         }
 
         @Override
         public int hashCode() {
             int result = item.hashCode();
             result = 31 * result + meta;
-
+            result = 31 * result + (tag != null ? tag.hashCode() : 0);
             return result;
         }
     }
