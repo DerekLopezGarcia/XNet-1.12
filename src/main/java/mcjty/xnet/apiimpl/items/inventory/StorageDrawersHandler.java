@@ -77,6 +77,12 @@ public final class StorageDrawersHandler extends GenericItemHandler {
         return info.count < info.capacity;
     }
 
+    /** Drawers already answer from a per-drawer summary; no fingerprint (plain TTL). */
+    @Override
+    public long fingerprint(@Nonnull IItemHandler handler) {
+        return Fingerprints.UNKNOWN;
+    }
+
     @Override
     public long freeSpaceFor(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
         return DrawerSlotCache.freeSpaceFor(handler, stack);

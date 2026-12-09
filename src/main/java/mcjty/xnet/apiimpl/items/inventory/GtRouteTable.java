@@ -104,6 +104,35 @@ final class GtRouteTable {
         this.routes = routes;
     }
 
+    /** Set by insert(): a route was skipped because the pipe's per-second limit was reached. */
+    static boolean lastThroughputLimited;
+
+    /** Route list identity + every destination's content fingerprint (see Fingerprints). */
+    long fingerprint() {
+        if (!simpleSource || routeList == null) {
+            return Fingerprints.UNKNOWN;
+        }
+        long fp = System.identityHashCode(routeList);
+        for (RouteEntry e : routes) {
+            if (e.dest == null) {
+                continue;
+            }
+            if (e.pipeCover != null || e.tileCover != null) {
+                // Covers (robot arms, filters) decide on state we do not hash.
+                return Fingerprints.UNKNOWN;
+            }
+            InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
+            if (inv instanceof GtItemPipeHandler) {
+                return Fingerprints.UNKNOWN;
+            }
+            fp = Fingerprints.combine(fp, Fingerprints.of(inv, e.dest));
+            if (fp == Fingerprints.UNKNOWN) {
+                return fp;
+            }
+        }
+        return fp;
+    }
+
     /** Is this pipe handled here (true) or must the whole call go to GT (false)? */
     boolean isFastPathUsable() {
         return simpleSource;
@@ -269,6 +298,7 @@ final class GtRouteTable {
     /** Remaining stack after an insert into this pipe; same contract as IItemHandler.insertItem. */
     ItemStack insert(IItemHandler gtHandler, ItemStack stack, boolean simulate) throws InsertFailure {
         ItemStack current = stack;
+        lastThroughputLimited = false;
         try {
             if ((Boolean) Reflect.invoke(pipe, "isFaceBlocked", facing)) {
                 return stack;
@@ -276,7 +306,11 @@ final class GtRouteTable {
             int transferred = ((Number) Reflect.invoke(pipe, "getTransferredItems")).intValue();
             for (RouteEntry e : routes) {
                 int allowed = Math.max(0, Math.min(e.maxPerSecond - transferred, current.getCount()));
-                if (allowed == 0 || !matches(e, current)) {
+                if (allowed == 0) {
+                    lastThroughputLimited = true;
+                    continue;
+                }
+                if (!matches(e, current)) {
                     continue;
                 }
                 if (e.pipeCover != null) {

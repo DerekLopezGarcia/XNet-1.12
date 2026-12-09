@@ -14,6 +14,7 @@ import mcjty.xnet.apiimpl.EnumStringTranslators;
 import mcjty.xnet.api.keys.ConsumerId;
 import mcjty.xnet.api.keys.SidedConsumer;
 import mcjty.xnet.compat.RFToolsSupport;
+import mcjty.xnet.apiimpl.items.inventory.Fingerprints;
 import mcjty.xnet.apiimpl.items.inventory.GtItemPipeHandler;
 import mcjty.xnet.apiimpl.items.inventory.InsertDebugStats;
 import mcjty.xnet.apiimpl.items.inventory.InventoryHandler;
@@ -60,7 +61,50 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     // the destination rejected the whole stack, and it is cleared when the channel is rebuilt.
     private static final boolean NEGATIVE_CACHE = Boolean.parseBoolean(System.getProperty("xnet.negativeCache", "true"));
     private static final int NEGATIVE_CACHE_TTL = 20; // ticks
-    private final Map<SidedConsumer, Map<ItemKey, Long>> negativeCache = new HashMap<>();
+    private final Map<SidedConsumer, Map<ItemKey, NegEntry>> negativeCache = new HashMap<>();
+    // After NEGATIVE_CACHE_TTL an entry is re-checked against the destination's content
+    // fingerprint: unchanged -> still rejected, extend without simulating. Only after
+    // NEGATIVE_CACHE_MAX_AGE (or a changed/unknown fingerprint) is the insert simulated again.
+    private static final int NEGATIVE_CACHE_MAX_AGE = Integer.getInteger("xnet.negativeCacheMaxAge", 200); // ticks
+    public static final AtomicLong FINGERPRINT_EXTENDS = new AtomicLong();
+    public static final AtomicLong FINGERPRINT_CHANGED = new AtomicLong();
+
+    private static final class NegEntry {
+        long until;
+        final long born;
+        final long fingerprint;
+
+        NegEntry(long until, long born, long fingerprint) {
+            this.until = until;
+            this.born = born;
+            this.fingerprint = fingerprint;
+        }
+    }
+
+    private void putNegative(SidedConsumer consumer, ItemKey key, long now, @Nullable InventoryHandler inventory,
+                             @Nullable IItemHandler handler, boolean transientReject) {
+        long fp = transientReject || inventory == null || handler == null
+                ? Fingerprints.UNKNOWN : Fingerprints.of(inventory, handler);
+        negativeCache.computeIfAbsent(consumer, k -> new HashMap<>())
+                .put(key.frozen(), new NegEntry(now + NEGATIVE_CACHE_TTL, now, fp));
+    }
+
+    /** Is this expired entry still valid because the destination did not change? */
+    private boolean stillRejected(SidedConsumer consumer, NegEntry ne, long now) {
+        if (ne.fingerprint == Fingerprints.UNKNOWN || now - ne.born >= NEGATIVE_CACHE_MAX_AGE) {
+            return false;
+        }
+        CachedHandler ch = handlerCache.get(consumer);
+        if (ch == null || ch.handler == null || ch.inventory == null || ch.te == null || ch.te.isInvalid()) {
+            return false;
+        }
+        if (Fingerprints.of(ch.inventory, ch.handler) == ne.fingerprint) {
+            FINGERPRINT_EXTENDS.incrementAndGet();
+            return true;
+        }
+        FINGERPRINT_CHANGED.incrementAndGet();
+        return false;
+    }
 
     // Point 1: avoid resolving the destination TileEntity and IItemHandler
     // (world.getTileEntity, capability dispatch, wrappers) on every insert.
@@ -345,11 +389,16 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             if (settings.getMatcher().test(stack)) {
                 SidedConsumer consumer = entry.getKey();
                 if (NEGATIVE_CACHE) {
-                    Map<ItemKey, Long> blocked = negativeCache.get(consumer);
+                    Map<ItemKey, NegEntry> blocked = negativeCache.get(consumer);
                     if (blocked != null) {
-                        Long until = blocked.get(key);
-                        if (until != null) {
-                            if (now < until) {
+                        NegEntry ne = blocked.get(key);
+                        if (ne != null) {
+                            boolean skip = now < ne.until;
+                            if (!skip && stillRejected(consumer, ne, now)) {
+                                ne.until = now + NEGATIVE_CACHE_TTL;
+                                skip = true;
+                            }
+                            if (skip) {
                                 CACHE_SKIPS.incrementAndGet();
                                 if (InsertDebugStats.enabled) {
                                     recordSkip(context, world, consumer, stack, InsertDebugStats.Kind.SKIP_NEGATIVE);
@@ -426,7 +475,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                                             InsertDebugStats.Kind.SKIP_PRECHECK);
                                 }
                                 if (NEGATIVE_CACHE) {
-                                    negativeCache.computeIfAbsent(consumer, k -> new HashMap<>()).put(key.frozen(), now + NEGATIVE_CACHE_TTL);
+                                    // canAccept ignores pipe throughput: not transient.
+                                    putNegative(consumer, key, now, inventory, handler, false);
                                 }
                                 continue;
                             } else {
@@ -463,8 +513,12 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                             return 0;
                         }
                     } else if (NEGATIVE_CACHE) {
-                        // The whole stack was rejected: skip this consumer for a few ticks.
-                        negativeCache.computeIfAbsent(consumer, k -> new HashMap<>()).put(key.frozen(), now + NEGATIVE_CACHE_TTL);
+                        // The whole stack was rejected: skip this consumer for a few ticks, and
+                        // longer while its contents do not change. A GT pipe that only refused
+                        // because of its per-second limit gets the plain TTL.
+                        boolean transientReject = resolved.inventory == GtItemPipeHandler.INSTANCE
+                                && GtItemPipeHandler.lastInsertThroughputLimited();
+                        putNegative(consumer, key, now, resolved.inventory, resolved.handler, transientReject);
                     }
                 }
             }

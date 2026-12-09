@@ -73,6 +73,15 @@ public interface InventoryHandler {
     @Nonnull
     ItemStack insert(@Nonnull IItemHandler handler, @Nonnull ItemStack stack, boolean simulate);
 
+    /**
+     * Fingerprint of the inventory's contents, or {@link Fingerprints#UNKNOWN}. While it is
+     * unchanged, a "rejected" answer for an item stays valid (up to a maximum age). Default:
+     * slot-by-slot hash. Use {@link Fingerprints#of} to get the per-tick memoised value.
+     */
+    default long fingerprint(@Nonnull IItemHandler handler) {
+        return Fingerprints.slots(handler);
+    }
+
     /** Drop any cached state (channel rebuilt, settings changed). */
     default void clearCache() {
     }

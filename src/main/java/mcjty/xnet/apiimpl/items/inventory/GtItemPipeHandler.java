@@ -102,6 +102,25 @@ public final class GtItemPipeHandler implements InventoryHandler {
     /** Whether the last {@link #insert} went through GT's own code (server thread only; diagnostics). */
     private static boolean lastNative;
 
+    /**
+     * Fingerprint of everything this pipe can deliver to: the route list plus each route
+     * destination's contents. UNKNOWN when the fast path is not in use (covers on the source
+     * side, table unavailable) or a destination has no fingerprint.
+     */
+    @Override
+    public long fingerprint(@Nonnull IItemHandler handler) {
+        if (!routeTable) {
+            return Fingerprints.UNKNOWN;
+        }
+        GtRouteTable table = GtRouteTable.get(handler);
+        return table == null ? Fingerprints.UNKNOWN : table.fingerprint();
+    }
+
+    /** True when the last route-table insert skipped a route because of the pipe's throughput limit. */
+    public static boolean lastInsertThroughputLimited() {
+        return GtRouteTable.lastThroughputLimited;
+    }
+
     public static boolean lastInsertWasNative() {
         return lastNative;
     }
