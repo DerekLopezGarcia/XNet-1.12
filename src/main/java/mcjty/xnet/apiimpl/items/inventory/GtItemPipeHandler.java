@@ -121,6 +121,9 @@ public final class GtItemPipeHandler implements InventoryHandler {
         return GtRouteTable.lastThroughputLimited;
     }
 
+    /** Negative-cache entries that got no fingerprint because the pipe hit its per-second limit. */
+    public static final AtomicLong FP_THROUGHPUT = new AtomicLong();
+
     public static boolean lastInsertWasNative() {
         return lastNative;
     }
@@ -172,6 +175,7 @@ public final class GtItemPipeHandler implements InventoryHandler {
     @Override
     public String stats() {
         return "routeTable=" + routeTable + " fast=" + FAST_CALLS.get() + " gt=" + GT_CALLS.get()
-                + " precheckRejects=" + REJECTED_BY_PRECHECK.get() + " errors=" + ERRORS.get();
+                + " precheckRejects=" + REJECTED_BY_PRECHECK.get() + " errors=" + ERRORS.get()
+                + " " + GtRouteTable.fpReasonStats() + " fpThroughput=" + FP_THROUGHPUT.get();
     }
 }

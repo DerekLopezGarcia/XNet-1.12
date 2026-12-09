@@ -518,6 +518,9 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                         // because of its per-second limit gets the plain TTL.
                         boolean transientReject = resolved.inventory == GtItemPipeHandler.INSTANCE
                                 && GtItemPipeHandler.lastInsertThroughputLimited();
+                        if (transientReject) {
+                            GtItemPipeHandler.FP_THROUGHPUT.incrementAndGet();
+                        }
                         putNegative(consumer, key, now, resolved.inventory, resolved.handler, transientReject);
                     }
                 }

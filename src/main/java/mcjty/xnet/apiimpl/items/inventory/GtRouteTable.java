@@ -108,28 +108,61 @@ final class GtRouteTable {
     static boolean lastThroughputLimited;
 
     /** Route list identity + every destination's content fingerprint (see Fingerprints). */
+    /** Why a pipe's fingerprint came out (un)known; counted once per pipe per tick (memoised). */
+    enum FpReason { KNOWN, SOURCE_COVER, NO_ROUTES, PIPE_COVER, TILE_COVER, NESTED_PIPE, DEST_DRAWER, DEST_UNKNOWN }
+
+    static final java.util.concurrent.atomic.AtomicLong[] FP_REASONS = new java.util.concurrent.atomic.AtomicLong[FpReason.values().length];
+
+    static {
+        for (int i = 0; i < FP_REASONS.length; i++) {
+            FP_REASONS[i] = new java.util.concurrent.atomic.AtomicLong();
+        }
+    }
+
+    static String fpReasonStats() {
+        StringBuilder sb = new StringBuilder("fp[");
+        for (FpReason r : FpReason.values()) {
+            if (r.ordinal() > 0) {
+                sb.append(' ');
+            }
+            sb.append(r.name().toLowerCase()).append('=').append(FP_REASONS[r.ordinal()].get());
+        }
+        return sb.append(']').toString();
+    }
+
+    private static long unknown(FpReason r) {
+        FP_REASONS[r.ordinal()].incrementAndGet();
+        return Fingerprints.UNKNOWN;
+    }
+
     long fingerprint() {
-        if (!simpleSource || routeList == null) {
-            return Fingerprints.UNKNOWN;
+        if (!simpleSource) {
+            return unknown(FpReason.SOURCE_COVER);
+        }
+        if (routeList == null) {
+            return unknown(FpReason.NO_ROUTES);
         }
         long fp = System.identityHashCode(routeList);
         for (RouteEntry e : routes) {
             if (e.dest == null) {
                 continue;
             }
-            if (e.pipeCover != null || e.tileCover != null) {
-                // Covers (robot arms, filters) decide on state we do not hash.
-                return Fingerprints.UNKNOWN;
+            if (e.pipeCover != null) {
+                return unknown(FpReason.PIPE_COVER);
+            }
+            if (e.tileCover != null) {
+                return unknown(FpReason.TILE_COVER);
             }
             InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
             if (inv instanceof GtItemPipeHandler) {
-                return Fingerprints.UNKNOWN;
+                return unknown(FpReason.NESTED_PIPE);
             }
             fp = Fingerprints.combine(fp, Fingerprints.of(inv, e.dest));
             if (fp == Fingerprints.UNKNOWN) {
-                return fp;
+                return unknown(inv instanceof StorageDrawersHandler ? FpReason.DEST_DRAWER : FpReason.DEST_UNKNOWN);
             }
         }
+        FP_REASONS[FpReason.KNOWN.ordinal()].incrementAndGet();
         return fp;
     }
 
