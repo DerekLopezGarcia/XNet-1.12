@@ -60,6 +60,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     private static final long HANDLER_CACHE_TTL_NS = 5_000_000_000L;
     private final Map<SidedConsumer, CachedFluidHandler> handlerCache = new HashMap<>();
     private final Map<mcjty.xnet.api.keys.ConsumerId, BlockPos> consumerPosCache = new HashMap<>();
+    // Transient: next fluid index to try first for unfiltered extractors on multi-fluid handlers.
+    private final Map<SidedConsumer, Integer> fluidRotation = new HashMap<>();
 
     // Lightweight counters for /xnetcachestats (reset with /xnetcachestats reset).
     public static final AtomicLong FLUID_SIMULATE_CALLS = new AtomicLong();
@@ -115,7 +117,6 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
         updateCache(channel, context);
         // @todo optimize
         World world = context.getControllerWorld();
-        extractorsLoop:
         for (Map.Entry<SidedConsumer, FluidConnectorSettings> entry : fluidExtractors.entrySet()) {
             FluidConnectorSettings settings = entry.getValue();
             if (settings.getSpeed() == 0 || d % settings.getSpeed() != 0) {
@@ -155,31 +156,96 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                         toextract = Math.min(toextract, canextract);
                     }
 
-                    List<Pair<SidedConsumer, FluidConnectorSettings>> inserted = new ArrayList<>();
-                    int remaining;
-                    do {
-                        // Imagine the pathological case where we're extracting from a container that works in 13mB
-                        // increments and inserting into a container that works in 17mB increments. We should end up
-                        // with toextract = 884 at the end of this loop, given that it started at 1000.
-                        FluidStack stack = fetchFluid(handler, true, extractMatcher, toextract);
-                        if (stack == null) continue extractorsLoop;
-                        toextract = stack.amount;
-                        inserted.clear();
-                        remaining = insertFluidSimulate(inserted, context, stack);
-                        toextract -= remaining;
-                        if (inserted.isEmpty() || toextract <= 0) continue extractorsLoop;
-                    } while(remaining > 0);
-                    if (context.checkAndConsumeRF(ConfigSetup.controllerOperationRFT.get())) {
-                        FluidStack stack = fetchFluid(handler, false, extractMatcher, toextract);
-                        if (stack == null) {
-                            throw new NullPointerException(handler.getClass().getName() + " misbehaved! handler.drain(" + toextract + ", true) returned null, even though handler.drain(" + toextract + ", false) did not");
+                    if (extractMatcher != null) {
+                        transferFluid(context, handler, extractMatcher, toextract);
+                        continue;
+                    }
+
+                    // No filter: handler.drain(int) only ever drains the FIRST tank that has fluid (multi-tank
+                    // blocks, GT quad pipes...). If no consumer accepts that fluid, the rest were never tried.
+                    // Try every distinct drainable fluid, starting at a rotating index so none is starved.
+                    List<FluidStack> candidates = collectDrainableFluids(handler);
+                    if (candidates.isEmpty()) {
+                        transferFluid(context, handler, null, toextract);
+                        continue;
+                    }
+                    int n = candidates.size();
+                    int start = Math.floorMod(fluidRotation.getOrDefault(consumer, 0), n);
+                    for (int k = 0; k < n; k++) {
+                        int idx = (start + k) % n;
+                        if (transferFluid(context, handler, candidates.get(idx), toextract)) {
+                            fluidRotation.put(consumer, idx + 1);
+                            break;
                         }
-                        insertFluidReal(context, inserted, stack);
                     }
                 }
             }
         }
 
+    }
+
+    /**
+     * Simulate then perform one transfer from {@code handler} to the consumers.
+     * @param matcher fluid to drain, or null to use the legacy {@code drain(int)} path
+     * @return true if a destination was found (one operation spent for this extractor), false if nothing could move
+     */
+    private boolean transferFluid(@Nonnull IControllerContext context, @Nonnull IFluidHandler handler, @Nullable FluidStack matcher, int toextract) {
+        List<Pair<SidedConsumer, FluidConnectorSettings>> inserted = new ArrayList<>();
+        int remaining;
+        do {
+            // Imagine the pathological case where we're extracting from a container that works in 13mB
+            // increments and inserting into a container that works in 17mB increments. We should end up
+            // with toextract = 884 at the end of this loop, given that it started at 1000.
+            FluidStack stack = fetchFluid(handler, true, matcher, toextract);
+            if (stack == null || stack.amount <= 0) {
+                return false;
+            }
+            toextract = stack.amount;
+            inserted.clear();
+            remaining = insertFluidSimulate(inserted, context, stack);
+            toextract -= remaining;
+            if (inserted.isEmpty() || toextract <= 0) {
+                return false;
+            }
+        } while (remaining > 0);
+        if (context.checkAndConsumeRF(ConfigSetup.controllerOperationRFT.get())) {
+            FluidStack stack = fetchFluid(handler, false, matcher, toextract);
+            if (stack == null) {
+                throw new NullPointerException(handler.getClass().getName() + " misbehaved! handler.drain(" + toextract + ", true) returned null, even though handler.drain(" + toextract + ", false) did not");
+            }
+            insertFluidReal(context, inserted, stack);
+        }
+        return true;
+    }
+
+    /** Distinct (fluid + NBT) contents of every tank that reports it can be drained. */
+    @Nonnull
+    private static List<FluidStack> collectDrainableFluids(@Nonnull IFluidHandler handler) {
+        List<FluidStack> result = new ArrayList<>();
+        IFluidTankProperties[] props = handler.getTankProperties();
+        if (props == null) {
+            return result;
+        }
+        for (IFluidTankProperties p : props) {
+            if (p == null) {
+                continue;
+            }
+            FluidStack contents = p.getContents();
+            if (contents == null || contents.amount <= 0 || !p.canDrain() || !p.canDrainFluidType(contents)) {
+                continue;
+            }
+            boolean dup = false;
+            for (FluidStack seen : result) {
+                if (seen.isFluidEqual(contents)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                result.add(contents.copy());
+            }
+        }
+        return result;
     }
 
 
@@ -190,6 +256,7 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
         negativeCache.clear();
         handlerCache.clear();
         consumerPosCache.clear();
+        fluidRotation.clear();
     }
 
     private FluidStack fetchFluid(IFluidHandler handler, boolean simulate, @Nullable FluidStack matcher, int rate) {
@@ -346,6 +413,7 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
         if (fluidExtractors == null) {
             handlerCache.clear();
             consumerPosCache.clear();
+            fluidRotation.clear();
             fluidExtractors = new HashMap<>();
             fluidConsumers = new ArrayList<>();
             Map<SidedConsumer, IConnectorSettings> connectors = context.getConnectors(channel);
