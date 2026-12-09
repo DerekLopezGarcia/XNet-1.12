@@ -14,10 +14,18 @@ import mcjty.xnet.apiimpl.EnumStringTranslators;
 import mcjty.xnet.api.keys.ConsumerId;
 import mcjty.xnet.api.keys.SidedConsumer;
 import mcjty.xnet.compat.RFToolsSupport;
+import mcjty.xnet.apiimpl.items.inventory.Fingerprints;
+import mcjty.xnet.apiimpl.items.inventory.GtItemPipeHandler;
+import mcjty.xnet.apiimpl.items.inventory.InsertDebugStats;
+import mcjty.xnet.apiimpl.items.inventory.InventoryHandler;
+import mcjty.xnet.apiimpl.items.inventory.InventoryHandlerRegistry;
+import mcjty.xnet.apiimpl.items.inventory.StorageDrawersHandler;
+import mcjty.xnet.apiimpl.items.inventory.TickClock;
 import mcjty.xnet.config.ConfigSetup;
 import mcjty.xnet.setup.ModSetup;
 import net.minecraft.inventory.IInventory;
 import net.minecraft.inventory.ISidedInventory;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
@@ -27,14 +35,15 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 import net.minecraftforge.items.CapabilityItemHandler;
 import net.minecraftforge.items.IItemHandler;
-import net.minecraftforge.items.ItemHandlerHelper;
 import net.minecraftforge.items.wrapper.InvWrapper;
+import net.minecraftforge.items.ItemHandlerHelper;
 import net.minecraftforge.items.wrapper.SidedInvWrapper;
 import org.apache.commons.lang3.tuple.Pair;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 
 public class ItemChannelSettings extends DefaultChannelSettings implements IChannelSettings {
@@ -46,6 +55,135 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     // Cache data
     private Map<SidedConsumer, ItemConnectorSettings> itemExtractors = null;
     private List<Pair<SidedConsumer, ItemConnectorSettings>> itemConsumers = null;
+
+    // Negative cache: per consumer + item, remember until when a full simulate was rejected.
+    // This is intentionally conservative: it only skips a consumer for a short time after
+    // the destination rejected the whole stack, and it is cleared when the channel is rebuilt.
+    private static final boolean NEGATIVE_CACHE = Boolean.parseBoolean(System.getProperty("xnet.negativeCache", "true"));
+    private static final int NEGATIVE_CACHE_TTL = 20; // ticks
+    // Laid out per item: one lookup per stack gives the entries of every consumer, indexed by the
+    // consumer's position in itemConsumers. A real insert into a consumer bumps its epoch, which
+    // invalidates all its entries at once (they are dropped lazily when met).
+    private final Map<ItemKey, NegRow> negativeCache = new HashMap<>();
+    private int[] consumerEpoch = new int[0];
+    private final Map<SidedConsumer, Integer> consumerIndex = new HashMap<>();
+    private final ItemKey probe = new ItemKey();
+    private static final int NEGATIVE_CACHE_MAX_ITEMS = 8192;
+
+    private static final class NegRow {
+        NegEntry[] byConsumer;
+
+        NegRow(int consumers) {
+            byConsumer = new NegEntry[consumers];
+        }
+    }
+    // After NEGATIVE_CACHE_TTL an entry is re-checked against the destination's content
+    // fingerprint: unchanged -> still rejected, extend without simulating. Only after
+    // NEGATIVE_CACHE_MAX_AGE (or a changed/unknown fingerprint) is the insert simulated again.
+    private static final int NEGATIVE_CACHE_MAX_AGE = Integer.getInteger("xnet.negativeCacheMaxAge", 200); // ticks
+    public static final AtomicLong FINGERPRINT_EXTENDS = new AtomicLong();
+    public static final AtomicLong FINGERPRINT_CHANGED = new AtomicLong();
+
+    private static final class NegEntry {
+        long until;
+        final long born;
+        final long fingerprint;
+        final int epoch;
+        /** The destination as resolved when rejected: re-checked without a handlerCache lookup. */
+        @Nullable final CachedHandler target;
+
+        NegEntry(long until, long born, long fingerprint, int epoch, @Nullable CachedHandler target) {
+            this.until = until;
+            this.born = born;
+            this.fingerprint = fingerprint;
+            this.epoch = epoch;
+            this.target = target;
+        }
+    }
+
+    /** The row for this item, created if needed; sized for the current consumer list. */
+    private NegRow rowFor(@Nullable NegRow row, ItemKey key) {
+        int n = itemConsumers.size();
+        if (row == null) {
+            if (negativeCache.size() >= NEGATIVE_CACHE_MAX_ITEMS) {
+                negativeCache.clear();
+            }
+            row = new NegRow(n);
+            negativeCache.put(key.frozen(), row);
+        } else if (row.byConsumer.length != n) {
+            row.byConsumer = new NegEntry[n];
+        }
+        return row;
+    }
+
+    private NegRow putNegative(@Nullable NegRow row, int idx, ItemKey key, long now, CachedHandler target,
+                               boolean transientReject) {
+        InventoryHandler inventory = target.inventory;
+        IItemHandler handler = target.handler;
+        long fp = transientReject || inventory == null || handler == null
+                ? Fingerprints.UNKNOWN : Fingerprints.of(inventory, handler);
+        row = rowFor(row, key);
+        row.byConsumer[idx] = new NegEntry(now + NEGATIVE_CACHE_TTL, now, fp, consumerEpoch[idx],
+                fp == Fingerprints.UNKNOWN ? null : target);
+        return row;
+    }
+
+    /** A real insert went into this consumer: forget all its rejections. */
+    private void consumerChanged(SidedConsumer consumer) {
+        Integer idx = consumerIndex.get(consumer);
+        if (idx != null && idx < consumerEpoch.length) {
+            consumerEpoch[idx]++;
+        }
+    }
+
+    /** Is this expired entry still valid because the destination did not change? */
+    private boolean stillRejected(SidedConsumer consumer, NegEntry ne, long now) {
+        if (ne.fingerprint == Fingerprints.UNKNOWN || now - ne.born >= NEGATIVE_CACHE_MAX_AGE) {
+            return false;
+        }
+        // The handler resolved at rejection time, without a map lookup; once its handlerCache
+        // lifetime is over fall back to the current cache entry (refreshed by resolveTarget).
+        CachedHandler ch = ne.target;
+        if (ch == null || !TickClock.isLive(now, ch.expires, HANDLER_CACHE_TTL)) {
+            ch = handlerCache.get(consumer);
+        }
+        if (ch == null || ch.handler == null || ch.inventory == null || ch.te == null || ch.te.isInvalid()) {
+            return false;
+        }
+        if (Fingerprints.of(ch.inventory, ch.handler) == ne.fingerprint) {
+            FINGERPRINT_EXTENDS.incrementAndGet();
+            return true;
+        }
+        FINGERPRINT_CHANGED.incrementAndGet();
+        return false;
+    }
+
+    // Point 1: avoid resolving the destination TileEntity and IItemHandler
+    // (world.getTileEntity, capability dispatch, wrappers) on every insert.
+    // Entries are short lived and are cleared when the channel cache is rebuilt.
+    private static final long HANDLER_CACHE_TTL = 100; // world ticks (5 s)
+    private final Map<SidedConsumer, CachedHandler> handlerCache = new HashMap<>();
+    private final Map<ConsumerId, BlockPos> consumerPosCache = new HashMap<>();
+
+    // Lightweight counters for /xnetcachestats (reset with /xnetcachestats reset).
+    public static final AtomicLong SIMULATE_CALLS = new AtomicLong();
+    public static final AtomicLong CONSUMER_CHECKS = new AtomicLong();
+    public static final AtomicLong CACHE_SKIPS = new AtomicLong();
+    public static final AtomicLong SIMULATED_INSERTS = new AtomicLong();
+    public static final AtomicLong REAL_INSERTS = new AtomicLong();
+    public static final AtomicLong HANDLER_CACHE_HITS = new AtomicLong();
+    public static final AtomicLong HANDLER_CACHE_MISSES = new AtomicLong();
+    // Diagnostics: per-handler-type simulate counts
+    public static final AtomicLong DRAWER_SIMULATES = new AtomicLong();
+    public static final AtomicLong GT_PIPE_SIMULATES = new AtomicLong();
+    public static final AtomicLong NORMAL_SIMULATES = new AtomicLong();
+    public static final AtomicLong DRAWER_SKIP_HITS = new AtomicLong();
+    // Per-destination / per-item diagnostics live in InsertDebugStats (off by default,
+    // -Dxnet.cacheDebug=true or /xnetpipestats start). They replace the old String-keyed
+    // DRAWER_TARGET_COUNTS / GT_PIPE_TARGET_COUNTS / GT_PIPE_ITEM_COUNTS maps.
+    public static final AtomicLong DRAWER_SKIP_MISSES = new AtomicLong();
+    // Diagnostics: empty drawer fallthrough to virtual slot 0 (kept here for existing scripts)
+    public static final AtomicLong EMPTY_DRAWER_FALLTHROUGH = StorageDrawersHandler.EMPTY_DRAWER_FALLTHROUGH;
 
 
     public enum ChannelMode {
@@ -163,10 +301,11 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                 continue;
             }
 
-            ConsumerId consumerId = entry.getKey().getConsumerId();
-            BlockPos extractorPos = context.findConsumerPosition(consumerId);
+            SidedConsumer consumer = entry.getKey();
+            ConsumerId consumerId = consumer.getConsumerId();
+            BlockPos extractorPos = getCachedConsumerPos(context, consumerId);
             if (extractorPos != null) {
-                EnumFacing side = entry.getKey().getSide();
+                EnumFacing side = consumer.getSide();
                 BlockPos pos = extractorPos.offset(side);
                 if (!WorldTools.chunkLoaded(world, pos)) {
                     continue;
@@ -179,12 +318,15 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                     continue;
                 }
 
-                TileEntity te = world.getTileEntity(pos);
+                CachedHandler resolved = resolveTarget(world, consumer, pos, settings.getFacing());
+                if (resolved == null || resolved.te == null) {
+                    continue;
+                }
 
-                if (ModSetup.rftools && RFToolsSupport.isStorageScanner(te)) {
-                    RFToolsSupport.tickStorageScanner(context, settings, te, this);
+                if (ModSetup.rftools && resolved.storageScanner) {
+                    RFToolsSupport.tickStorageScanner(context, settings, resolved.te, this);
                 } else {
-                    IItemHandler handler = getItemHandlerAt(te, settings.getFacing());
+                    IItemHandler handler = resolved.handler;
                     if (handler != null) {
                         int idx = getStartExtractIndex(settings, consumerId, handler);
                         idx = tickItemHandler(context, settings, handler, idx);
@@ -282,18 +424,58 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
 
     // Returns what could not be inserted
     public int insertStackSimulate(@Nonnull List<Pair<SidedConsumer, ItemConnectorSettings>> inserted, @Nonnull IControllerContext context, @Nonnull ItemStack stack) {
+        SIMULATE_CALLS.incrementAndGet();
         World world = context.getControllerWorld();
         if (channelMode == ChannelMode.PRIORITY) {
             roundRobinOffset = 0;       // Always start at 0
         }
         int total = stack.getCount();
+        long now = world.getTotalWorldTime();
+        if (consumerEpoch.length != itemConsumers.size()) {
+            // Consumer list built elsewhere: start the per-consumer layout afresh.
+            negativeCache.clear();
+            consumerIndex.clear();
+            consumerEpoch = new int[itemConsumers.size()];
+            for (int k = 0; k < itemConsumers.size(); k++) {
+                consumerIndex.put(itemConsumers.get(k).getKey(), k);
+            }
+        }
+        ItemKey key = probe.set(stack);
+        NegRow row = NEGATIVE_CACHE ? negativeCache.get(key) : null;
+        if (row != null && row.byConsumer.length != itemConsumers.size()) {
+            row.byConsumer = new NegEntry[itemConsumers.size()];
+        }
         for (int j = 0 ; j < itemConsumers.size() ; j++) {
             int i = (j + roundRobinOffset) % itemConsumers.size();
             Pair<SidedConsumer, ItemConnectorSettings> entry = itemConsumers.get(i);
             ItemConnectorSettings settings = entry.getValue();
 
+            CONSUMER_CHECKS.incrementAndGet();
             if (settings.getMatcher().test(stack)) {
-                BlockPos consumerPos = context.findConsumerPosition(entry.getKey().getConsumerId());
+                SidedConsumer consumer = entry.getKey();
+                if (row != null) {
+                    NegEntry ne = row.byConsumer[i];
+                    if (ne != null) {
+                        if (ne.epoch != consumerEpoch[i]) {
+                            row.byConsumer[i] = null;
+                        } else {
+                            boolean skip = now < ne.until;
+                            if (!skip && stillRejected(consumer, ne, now)) {
+                                ne.until = now + NEGATIVE_CACHE_TTL;
+                                skip = true;
+                            }
+                            if (skip) {
+                                CACHE_SKIPS.incrementAndGet();
+                                if (InsertDebugStats.enabled) {
+                                    recordSkip(context, world, consumer, stack, InsertDebugStats.Kind.SKIP_NEGATIVE);
+                                }
+                                continue;
+                            }
+                            row.byConsumer[i] = null;
+                        }
+                    }
+                }
+                BlockPos consumerPos = getCachedConsumerPos(context, consumer.getConsumerId());
                 if (consumerPos != null) {
                     if (!WorldTools.chunkLoaded(world, consumerPos)) {
                         continue;
@@ -306,15 +488,19 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                         continue;
                     }
 
-                    EnumFacing side = entry.getKey().getSide();
+                    EnumFacing side = consumer.getSide();
                     BlockPos pos = consumerPos.offset(side);
-                    TileEntity te = world.getTileEntity(pos);
+                    CachedHandler resolved = resolveTarget(world, consumer, pos, settings.getFacing());
+                    if (resolved == null || resolved.te == null) {
+                        continue;
+                    }
                     int actuallyinserted;
                     int toinsert = total;
                     ItemStack remaining;
                     Integer count = settings.getCount();
 
-                    if (ModSetup.rftools && RFToolsSupport.isStorageScanner(te)) {
+                    if (ModSetup.rftools && resolved.storageScanner) {
+                        TileEntity te = resolved.te;
                         if (count != null) {
                             int amount = RFToolsSupport.countItems(te, settings.getMatcher(), count);
                             int caninsert = count - amount;
@@ -331,7 +517,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                         }
                         remaining = RFToolsSupport.insertItem(te, stack, true);
                     } else {
-                        IItemHandler handler = getItemHandlerAt(te, settings.getFacing());
+                        IItemHandler handler = resolved.handler;
                         if (handler != null) {
                             if (count != null) {
                                 int amount = countItems(handler, settings.getMatcher());
@@ -347,7 +533,30 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                                     stack.setCount(toinsert);
                                 }
                             }
-                            remaining = ItemHandlerHelper.insertItem(handler, stack, true);
+                            InventoryHandler inventory = resolved.inventory;
+                            if (!inventory.canAccept(handler, stack)) {
+                                DRAWER_SKIP_HITS.incrementAndGet();
+                                if (InsertDebugStats.enabled) {
+                                    InsertDebugStats.record(world.provider.getDimension(), pos, inventory.getId(), stack,
+                                            InsertDebugStats.Kind.SKIP_PRECHECK);
+                                }
+                                if (NEGATIVE_CACHE) {
+                                    // canAccept ignores pipe throughput: not transient.
+                                    row = putNegative(row, i, key, now, resolved, false);
+                                }
+                                continue;
+                            } else {
+                                DRAWER_SKIP_MISSES.incrementAndGet();
+                            }
+                            countSimulate(inventory);
+                            remaining = inventory.insert(handler, stack, true);
+                            if (InsertDebugStats.enabled) {
+                                InsertDebugStats.Kind kind = inventory != GtItemPipeHandler.INSTANCE
+                                        ? InsertDebugStats.Kind.SIM_OTHER
+                                        : GtItemPipeHandler.lastInsertWasNative()
+                                        ? InsertDebugStats.Kind.SIM_GT_NATIVE : InsertDebugStats.Kind.SIM_ROUTE_TABLE;
+                                InsertDebugStats.record(world.provider.getDimension(), pos, inventory.getId(), stack, kind);
+                            }
                         } else {
                             continue;
                         }
@@ -363,11 +572,22 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                         stack = remaining;
                     }
                     if (actuallyinserted > 0) {
+                        SIMULATED_INSERTS.incrementAndGet();
                         inserted.add(entry);
                         total -= actuallyinserted;
                         if (total <= 0) {
                             return 0;
                         }
+                    } else if (NEGATIVE_CACHE) {
+                        // The whole stack was rejected: skip this consumer for a few ticks, and
+                        // longer while its contents do not change. A GT pipe that only refused
+                        // because of its per-second limit gets the plain TTL.
+                        boolean transientReject = resolved.inventory == GtItemPipeHandler.INSTANCE
+                                && GtItemPipeHandler.lastInsertThroughputLimited();
+                        if (transientReject) {
+                            GtItemPipeHandler.FP_THROUGHPUT.incrementAndGet();
+                        }
+                        row = putNegative(row, i, key, now, resolved, transientReject);
                     }
                 }
             }
@@ -377,13 +597,22 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
 
     public void insertStackReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, ItemConnectorSettings>> inserted, @Nonnull ItemStack stack) {
         int total = stack.getCount();
+        World world = context.getControllerWorld();
         for (Pair<SidedConsumer, ItemConnectorSettings> entry : inserted) {
-            BlockPos consumerPosition = context.findConsumerPosition(entry.getKey().getConsumerId());
-            EnumFacing side = entry.getKey().getSide();
+            SidedConsumer consumer = entry.getKey();
+            BlockPos consumerPosition = getCachedConsumerPos(context, consumer.getConsumerId());
+            if (consumerPosition == null) {
+                continue;
+            }
+            EnumFacing side = consumer.getSide();
             ItemConnectorSettings settings = entry.getValue();
             BlockPos pos = consumerPosition.offset(side);
-            TileEntity te = context.getControllerWorld().getTileEntity(pos);
-            if (ModSetup.rftools && RFToolsSupport.isStorageScanner(te)) {
+            CachedHandler resolved = resolveTarget(world, consumer, pos, settings.getFacing());
+            if (resolved == null || resolved.te == null) {
+                continue;
+            }
+            if (ModSetup.rftools && resolved.storageScanner) {
+                TileEntity te = resolved.te;
                 int toinsert = total;
                 Integer count = settings.getCount();
                 if (count != null) {
@@ -412,6 +641,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                 }
 
                 if (actuallyinserted > 0) {
+                    REAL_INSERTS.incrementAndGet();
+                    consumerChanged(consumer);
                     roundRobinOffset = (roundRobinOffset + 1) % itemConsumers.size();
                     total -= actuallyinserted;
                     if (total <= 0) {
@@ -420,7 +651,10 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                 }
 
             } else {
-                IItemHandler handler = getItemHandlerAt(te, settings.getFacing());
+                IItemHandler handler = resolved.handler;
+                if (handler == null) {
+                    continue;
+                }
 
                 int toinsert = total;
                 Integer count = settings.getCount();
@@ -438,7 +672,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                         stack.setCount(toinsert);
                     }
                 }
-                ItemStack remaining = ItemHandlerHelper.insertItem(handler, stack, false);
+                ItemStack remaining = resolved.inventory.insert(handler, stack, false);
                 int actuallyinserted = toinsert - remaining.getCount();
                 if (count == null) {
                     // If we are not using a count then we restore 'stack' here as that is what
@@ -450,6 +684,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                 }
 
                 if (actuallyinserted > 0) {
+                    REAL_INSERTS.incrementAndGet();
+                    consumerChanged(consumer);
                     roundRobinOffset = (roundRobinOffset + 1) % itemConsumers.size();
                     total -= actuallyinserted;
                     if (total <= 0) {
@@ -508,6 +744,9 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
 
     private void updateCache(int channel, IControllerContext context) {
         if (itemExtractors == null) {
+            handlerCache.clear();
+            consumerPosCache.clear();
+            InventoryHandlerRegistry.clearCaches();
             itemExtractors = new HashMap<>();
             itemConsumers = new ArrayList<>();
             Map<SidedConsumer, IConnectorSettings> connectors = context.getConnectors(channel);
@@ -528,6 +767,12 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             }
 
             itemConsumers.sort((o1, o2) -> o2.getRight().getPriority().compareTo(o1.getRight().getPriority()));
+            negativeCache.clear();
+            consumerIndex.clear();
+            consumerEpoch = new int[itemConsumers.size()];
+            for (int k = 0; k < itemConsumers.size(); k++) {
+                consumerIndex.put(itemConsumers.get(k).getKey(), k);
+            }
         }
     }
 
@@ -535,6 +780,10 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     public void cleanCache() {
         itemExtractors = null;
         itemConsumers = null;
+        negativeCache.clear();
+        handlerCache.clear();
+        consumerPosCache.clear();
+        InventoryHandlerRegistry.clearCaches();
     }
 
     @Override
@@ -563,6 +812,10 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     public void update(Map<String, Object> data) {
         channelMode = ChannelMode.valueOf(((String)data.get(TAG_MODE)).toUpperCase());
         roundRobinOffset = 0;
+        negativeCache.clear();
+        handlerCache.clear();
+        consumerPosCache.clear();
+        InventoryHandlerRegistry.clearCaches();
     }
 
     @Nullable
@@ -584,5 +837,159 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         return null;
     }
 
+    /** Cheap per-handler-type counters (always on). */
+    private static void countSimulate(InventoryHandler inventory) {
+        if (inventory == GtItemPipeHandler.INSTANCE) {
+            GT_PIPE_SIMULATES.incrementAndGet();
+        } else if (inventory == StorageDrawersHandler.INSTANCE) {
+            DRAWER_SIMULATES.incrementAndGet();
+        } else {
+            NORMAL_SIMULATES.incrementAndGet();
+        }
+    }
+
+    /** Debug only: record a negative-cache skip against the consumer's destination. */
+    private void recordSkip(IControllerContext context, World world, SidedConsumer consumer, ItemStack stack,
+                            InsertDebugStats.Kind kind) {
+        BlockPos consumerPos = getCachedConsumerPos(context, consumer.getConsumerId());
+        if (consumerPos == null) {
+            return;
+        }
+        CachedHandler cached = handlerCache.get(consumer);
+        String id = cached != null && cached.inventory != null ? cached.inventory.getId() : null;
+        InsertDebugStats.record(world.provider.getDimension(), consumerPos.offset(consumer.getSide()), id, stack, kind);
+    }
+
+    @Nullable
+    private BlockPos getCachedConsumerPos(IControllerContext context, ConsumerId consumerId) {
+        BlockPos cached = consumerPosCache.get(consumerId);
+        if (cached != null) {
+            return cached;
+        }
+        BlockPos resolved = context.findConsumerPosition(consumerId);
+        if (resolved != null) {
+            consumerPosCache.put(consumerId, resolved);
+        }
+        return resolved;
+    }
+
+    @Nullable
+    private CachedHandler resolveTarget(World world, SidedConsumer consumer, BlockPos targetPos, EnumFacing facing) {
+        // World ticks instead of System.nanoTime(): this runs for every consumer on every simulate.
+        long now = world.getTotalWorldTime();
+        CachedHandler cached = handlerCache.get(consumer);
+        if (cached != null && TickClock.isLive(now, cached.expires, HANDLER_CACHE_TTL) && cached.side == facing
+                && cached.te != null && !cached.te.isInvalid() && cached.te.getWorld() == world) {
+            HANDLER_CACHE_HITS.incrementAndGet();
+            return cached;
+        }
+        HANDLER_CACHE_MISSES.incrementAndGet();
+        TileEntity te = world.getTileEntity(targetPos);
+        if (te == null || te.isInvalid()) {
+            handlerCache.remove(consumer);
+            return null;
+        }
+        boolean scanner = ModSetup.rftools && RFToolsSupport.isStorageScanner(te);
+        IItemHandler handler = scanner ? null : getItemHandlerAt(te, facing);
+        if (!scanner && handler == null) {
+            handlerCache.remove(consumer);
+            return null;
+        }
+        InventoryHandler inventory = handler == null ? null : InventoryHandlerRegistry.get(te, handler);
+        CachedHandler created = new CachedHandler(te, handler, inventory, facing, scanner, now + HANDLER_CACHE_TTL);
+        handlerCache.put(consumer, created);
+        return created;
+    }
+
+    private static final class CachedHandler {
+        private final TileEntity te;
+        private final IItemHandler handler;
+        /** Handler registered for {@link #handler}; null only for an RFTools storage scanner. */
+        private final InventoryHandler inventory;
+        private final EnumFacing side;
+        private final boolean storageScanner;
+        private final long expires;
+
+        private CachedHandler(TileEntity te, IItemHandler handler, InventoryHandler inventory, EnumFacing side, boolean storageScanner, long expires) {
+            this.te = te;
+            this.handler = handler;
+            this.inventory = inventory;
+            this.side = side;
+            this.storageScanner = storageScanner;
+            this.expires = expires;
+        }
+    }
+
+    /**
+     * Item + meta + NBT. Without the NBT, rejecting one variant of an item (a damaged tool,
+     * a filled cell...) blocked every other variant of it for NEGATIVE_CACHE_TTL ticks.
+     * Lookups use the stack's tag as is; {@link #frozen()} copies it before it is stored.
+     */
+    private static final class ItemKey {
+        // Mutable only for the per-channel lookup probe (set()); keys stored in maps are frozen().
+        private Item item;
+        private int meta;
+        @Nullable
+        private NBTTagCompound tag;
+        private int hash;
+
+        private ItemKey() {
+        }
+
+        private ItemKey(Item item, int meta, @Nullable NBTTagCompound tag, int hash) {
+            this.item = item;
+            this.meta = meta;
+            this.tag = tag;
+            this.hash = hash;
+        }
+
+        /**
+         * Item identity hashes are close together and metas are small: 31*h+meta put many GT
+         * meta items in the same buckets (treeified bins in the profile). Mix the bits instead.
+         */
+        private static int hashOf(Item item, int meta, @Nullable NBTTagCompound tag) {
+            int h = System.identityHashCode(item) * 0x9E3779B9 + meta * 0x85EBCA6B;
+            if (tag != null) {
+                h += tag.hashCode() * 0xC2B2AE35;
+            }
+            h ^= h >>> 16;
+            h *= 0x7FEB352D;
+            h ^= h >>> 15;
+            return h;
+        }
+
+        /** Reuse this key for a lookup; never store a probe in a map. */
+        private ItemKey set(ItemStack stack) {
+            this.item = stack.getItem();
+            this.meta = stack.getMetadata();
+            this.tag = stack.getTagCompound();
+            this.hash = hashOf(item, meta, tag);
+            return this;
+        }
+
+        /** A copy safe to keep in a map even if the original stack's NBT changes later. */
+        private ItemKey frozen() {
+            return new ItemKey(item, meta, tag == null ? null : tag.copy(), hash);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof ItemKey)) {
+                return false;
+            }
+            ItemKey other = (ItemKey) o;
+            return hash == other.hash && meta == other.meta && item == other.item && Objects.equals(tag, other.tag);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+    }
 
 }
+
+
