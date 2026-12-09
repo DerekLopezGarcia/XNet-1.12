@@ -80,9 +80,17 @@ final class GtRouteTable {
         @Nullable final TileEntity destTe;
         @Nullable final IItemHandler dest;
         @Nullable final InventoryHandler inventory;
+        /**
+         * For a filter/shutter cover on the target pipe: a hash of its class and saved state
+         * (filter items, mode, ignore meta/NBT, shutter open/closed), read when the table is
+         * built (at most every {@link #TTL} ticks), so a change shows up within a second.
+         * {@link Fingerprints#UNKNOWN} when there is no such cover or it could not be read.
+         */
+        final long gateState;
 
         RouteEntry(Object route, int maxPerSecond, Object pipeCover, Object tileCover,
                    TileEntity destTe, IItemHandler dest, InventoryHandler inventory) {
+            this.gateState = gateState(pipeCover);
             this.route = route;
             this.maxPerSecond = maxPerSecond;
             this.pipeCover = pipeCover;
@@ -109,7 +117,7 @@ final class GtRouteTable {
 
     /** Route list identity + every destination's content fingerprint (see Fingerprints). */
     /** Why a pipe's fingerprint came out (un)known; counted once per pipe per tick (memoised). */
-    enum FpReason { KNOWN, SOURCE_COVER, NO_ROUTES, PIPE_COVER, TILE_COVER, NESTED_PIPE, DEST_DRAWER, DEST_UNKNOWN }
+    enum FpReason { KNOWN, KNOWN_GATED, SOURCE_COVER, NO_ROUTES, PIPE_COVER, TILE_COVER, NESTED_PIPE, DEST_DRAWER, DEST_UNKNOWN }
 
     static final java.util.concurrent.atomic.AtomicLong[] FP_REASONS = new java.util.concurrent.atomic.AtomicLong[FpReason.values().length];
 
@@ -150,6 +158,21 @@ final class GtRouteTable {
     }
     private static final GateMatcher PIPE_GATE_COVER = new GateMatcher();
 
+    /** Hash of a gating pipe cover's saved state, or UNKNOWN when absent or unreadable. */
+    private static long gateState(@Nullable Object cover) {
+        if (cover == null || !PIPE_GATE_COVER.matches(cover)) {
+            return Fingerprints.UNKNOWN;
+        }
+        try {
+            net.minecraft.nbt.NBTTagCompound tag = new net.minecraft.nbt.NBTTagCompound();
+            Reflect.invoke(cover, "writeToNBT", tag);
+            long h = Fingerprints.combine(cover.getClass().getName().hashCode(), tag.hashCode());
+            return h == Fingerprints.UNKNOWN ? h + 1 : h;
+        } catch (Throwable t) {
+            return Fingerprints.UNKNOWN;
+        }
+    }
+
     private static long unknown(FpReason r) {
         FP_REASONS[r.ordinal()].incrementAndGet();
         return Fingerprints.UNKNOWN;
@@ -163,6 +186,7 @@ final class GtRouteTable {
             return unknown(FpReason.NO_ROUTES);
         }
         long fp = System.identityHashCode(routeList);
+        boolean gated = false;
         for (RouteEntry e : routes) {
             if (e.dest == null) {
                 continue;
@@ -172,7 +196,13 @@ final class GtRouteTable {
             // are configuration, bounded by the negative cache's maximum age. Filter and shutter
             // covers on the pipe gate items on their own state, so those stay excluded.
             if (e.pipeCover != null && PIPE_GATE_COVER.matches(e.pipeCover)) {
-                return unknown(FpReason.PIPE_COVER);
+                // Filter/shutter: fine as long as its saved state could be read; it then
+                // becomes part of the fingerprint. pipe_cover now counts unreadable ones.
+                if (e.gateState == Fingerprints.UNKNOWN) {
+                    return unknown(FpReason.PIPE_COVER);
+                }
+                gated = true;
+                fp = Fingerprints.combine(fp, e.gateState);
             }
             InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
             if (inv instanceof GtItemPipeHandler) {
@@ -183,7 +213,7 @@ final class GtRouteTable {
                 return unknown(inv instanceof StorageDrawersHandler ? FpReason.DEST_DRAWER : FpReason.DEST_UNKNOWN);
             }
         }
-        FP_REASONS[FpReason.KNOWN.ordinal()].incrementAndGet();
+        FP_REASONS[(gated ? FpReason.KNOWN_GATED : FpReason.KNOWN).ordinal()].incrementAndGet();
         return fp;
     }
 
