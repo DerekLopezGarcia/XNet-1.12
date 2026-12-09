@@ -19,6 +19,7 @@ import net.minecraft.util.EnumFacing;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
+import net.minecraftforge.fluids.Fluid;
 import net.minecraftforge.fluids.FluidStack;
 import net.minecraftforge.fluids.capability.CapabilityFluidHandler;
 import net.minecraftforge.fluids.capability.IFluidHandler;
@@ -31,6 +32,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class FluidChannelSettings extends DefaultChannelSettings implements IChannelSettings {
 
@@ -50,6 +52,59 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     // Cache data
     private Map<SidedConsumer, FluidConnectorSettings> fluidExtractors = null;
     private List<Pair<SidedConsumer, FluidConnectorSettings>> fluidConsumers = null;
+
+    private static final boolean NEGATIVE_CACHE = Boolean.parseBoolean(System.getProperty("xnet.negativeCache", "true"));
+    private static final int NEGATIVE_CACHE_TTL = 20;
+    // Per fluid: one row with an expiry per consumer (index in fluidConsumers). A real fill into a
+    // consumer bumps its epoch, which drops its rejections. No allocation per reject or fill.
+    private final Map<FluidKey, NegRow> negativeCache = new HashMap<>();
+    private int[] consumerEpoch = new int[0];
+    private final Map<SidedConsumer, Integer> consumerIndex = new HashMap<>();
+    private final FluidKey probe = new FluidKey();
+
+    private static final class NegRow {
+        long[] until;
+        int[] epoch;
+
+        NegRow(int n) {
+            until = new long[n];
+            epoch = new int[n];
+        }
+    }
+
+    private void syncLayout() {
+        if (consumerEpoch.length != fluidConsumers.size()) {
+            negativeCache.clear();
+            consumerIndex.clear();
+            consumerEpoch = new int[fluidConsumers.size()];
+            for (int k = 0; k < fluidConsumers.size(); k++) {
+                consumerIndex.put(fluidConsumers.get(k).getKey(), k);
+            }
+        }
+    }
+
+    private void consumerFilled(SidedConsumer consumer) {
+        Integer idx = consumerIndex.get(consumer);
+        if (idx != null && idx < consumerEpoch.length) {
+            consumerEpoch[idx]++;
+        }
+    }
+
+    // World ticks instead of System.nanoTime(), as for items: 100 ticks = the former 5 s.
+    private static final long HANDLER_CACHE_TTL = 100;
+    private final Map<SidedConsumer, CachedFluidHandler> handlerCache = new HashMap<>();
+    private final Map<mcjty.xnet.api.keys.ConsumerId, BlockPos> consumerPosCache = new HashMap<>();
+    // Transient: next fluid index to try first for unfiltered extractors on multi-fluid handlers.
+    private final Map<SidedConsumer, Integer> fluidRotation = new HashMap<>();
+
+    // Lightweight counters for /xnetcachestats (reset with /xnetcachestats reset).
+    public static final AtomicLong FLUID_SIMULATE_CALLS = new AtomicLong();
+    public static final AtomicLong FLUID_CONSUMER_CHECKS = new AtomicLong();
+    public static final AtomicLong FLUID_CACHE_SKIPS = new AtomicLong();
+    public static final AtomicLong FLUID_SIMULATED_FILLS = new AtomicLong();
+    public static final AtomicLong FLUID_REAL_FILLS = new AtomicLong();
+    public static final AtomicLong FLUID_HANDLER_CACHE_HITS = new AtomicLong();
+    public static final AtomicLong FLUID_HANDLER_CACHE_MISSES = new AtomicLong();
 
     public ChannelMode getChannelMode() {
         return channelMode;
@@ -96,23 +151,22 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
         updateCache(channel, context);
         // @todo optimize
         World world = context.getControllerWorld();
-        extractorsLoop:
         for (Map.Entry<SidedConsumer, FluidConnectorSettings> entry : fluidExtractors.entrySet()) {
             FluidConnectorSettings settings = entry.getValue();
             if (settings.getSpeed() == 0 || d % settings.getSpeed() != 0) {
                 continue;
             }
 
-            BlockPos extractorPos = context.findConsumerPosition(entry.getKey().getConsumerId());
+            SidedConsumer consumer = entry.getKey();
+            BlockPos extractorPos = getCachedConsumerPos(context, consumer.getConsumerId());
             if (extractorPos != null) {
-                EnumFacing side = entry.getKey().getSide();
+                EnumFacing side = consumer.getSide();
                 BlockPos pos = extractorPos.offset(side);
                 if (!WorldTools.chunkLoaded(world, pos)) {
                     continue;
                 }
 
-                TileEntity te = world.getTileEntity(pos);
-                IFluidHandler handler = getFluidHandlerAt(te, settings.getFacing());
+                IFluidHandler handler = resolveFluidHandler(world, consumer, pos, settings.getFacing());
                 // @todo report error somewhere?
                 if (handler != null) {
                     if (checkRedstone(world, settings, extractorPos)) {
@@ -124,38 +178,42 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
                     FluidStack extractMatcher = settings.getMatcher();
 
-                    int toextract = settings.getRate();
-
+                    int rate = settings.getRate();
                     Integer count = settings.getMinmax();
-                    if (count != null) {
-                        int amount = countFluid(handler, extractMatcher);
-                        int canextract = amount-count;
-                        if (canextract <= 0) {
-                            continue;
+
+                    if (extractMatcher != null) {
+                        int toextract = limitByMinmax(handler, extractMatcher, count, rate);
+                        if (toextract > 0) {
+                            transferFluid(context, handler, extractMatcher, toextract);
                         }
-                        toextract = Math.min(toextract, canextract);
+                        continue;
                     }
 
-                    List<Pair<SidedConsumer, FluidConnectorSettings>> inserted = new ArrayList<>();
-                    int remaining;
-                    do {
-                        // Imagine the pathological case where we're extracting from a container that works in 13mB
-                        // increments and inserting into a container that works in 17mB increments. We should end up
-                        // with toextract = 884 at the end of this loop, given that it started at 1000.
-                        FluidStack stack = fetchFluid(handler, true, extractMatcher, toextract);
-                        if (stack == null) continue extractorsLoop;
-                        toextract = stack.amount;
-                        inserted.clear();
-                        remaining = insertFluidSimulate(inserted, context, stack);
-                        toextract -= remaining;
-                        if (inserted.isEmpty() || toextract <= 0) continue extractorsLoop;
-                    } while(remaining > 0);
-                    if (context.checkAndConsumeRF(ConfigSetup.controllerOperationRFT.get())) {
-                        FluidStack stack = fetchFluid(handler, false, extractMatcher, toextract);
-                        if (stack == null) {
-                            throw new NullPointerException(handler.getClass().getName() + " misbehaved! handler.drain(" + toextract + ", true) returned null, even though handler.drain(" + toextract + ", false) did not");
+                    // No filter: handler.drain(int) only ever drains the FIRST tank that has fluid (multi-tank
+                    // blocks, GT quad pipes...). If no consumer accepts that fluid, the rest were never tried.
+                    // Try every distinct drainable fluid, starting at a rotating index so none is starved.
+                    List<FluidStack> candidates = collectDrainableFluids(handler);
+                    if (candidates.isEmpty()) {
+                        // Legacy path: min/max counts every fluid together (null matcher).
+                        int toextract = limitByMinmax(handler, null, count, rate);
+                        if (toextract > 0) {
+                            transferFluid(context, handler, null, toextract);
                         }
-                        insertFluidReal(context, inserted, stack);
+                        continue;
+                    }
+                    int n = candidates.size();
+                    int start = Math.floorMod(fluidRotation.getOrDefault(consumer, 0), n);
+                    for (int k = 0; k < n; k++) {
+                        int idx = (start + k) % n;
+                        // Min/max without a filter applies to each fluid separately.
+                        int toextract = limitByMinmax(handler, candidates.get(idx), count, rate);
+                        if (toextract <= 0) {
+                            continue;
+                        }
+                        if (transferFluid(context, handler, candidates.get(idx), toextract)) {
+                            fluidRotation.put(consumer, idx + 1);
+                            break;
+                        }
                     }
                 }
             }
@@ -163,11 +221,93 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
     }
 
+    /** Amount an extractor may take of {@code fluid} (null = all fluids together) so the source keeps {@code minmax}. */
+    private int limitByMinmax(IFluidHandler handler, @Nullable FluidStack fluid, @Nullable Integer minmax, int rate) {
+        if (minmax == null) {
+            return rate;
+        }
+        int canextract = countFluid(handler, fluid) - minmax;
+        return canextract <= 0 ? 0 : Math.min(rate, canextract);
+    }
+
+    /**
+     * Simulate then perform one transfer from {@code handler} to the consumers.
+     * @param matcher fluid to drain, or null to use the legacy {@code drain(int)} path
+     * @return true if a destination was found (one operation spent for this extractor), false if nothing could move
+     */
+    private boolean transferFluid(@Nonnull IControllerContext context, @Nonnull IFluidHandler handler, @Nullable FluidStack matcher, int toextract) {
+        List<Pair<SidedConsumer, FluidConnectorSettings>> inserted = new ArrayList<>();
+        int remaining;
+        do {
+            // Imagine the pathological case where we're extracting from a container that works in 13mB
+            // increments and inserting into a container that works in 17mB increments. We should end up
+            // with toextract = 884 at the end of this loop, given that it started at 1000.
+            FluidStack stack = fetchFluid(handler, true, matcher, toextract);
+            if (stack == null || stack.amount <= 0) {
+                return false;
+            }
+            toextract = stack.amount;
+            inserted.clear();
+            remaining = insertFluidSimulate(inserted, context, stack);
+            toextract -= remaining;
+            if (inserted.isEmpty() || toextract <= 0) {
+                return false;
+            }
+        } while (remaining > 0);
+        if (context.checkAndConsumeRF(ConfigSetup.controllerOperationRFT.get())) {
+            FluidStack stack = fetchFluid(handler, false, matcher, toextract);
+            if (stack == null) {
+                throw new NullPointerException(handler.getClass().getName() + " misbehaved! handler.drain(" + toextract + ", true) returned null, even though handler.drain(" + toextract + ", false) did not");
+            }
+            insertFluidReal(context, inserted, stack);
+        }
+        return true;
+    }
+
+    private final List<FluidStack> drainableScratch = new ArrayList<>();
+
+    /** Distinct (fluid + NBT) contents of every tank that reports it can be drained. */
+    @Nonnull
+    private List<FluidStack> collectDrainableFluids(@Nonnull IFluidHandler handler) {
+        // Reused between calls (server thread only); the caller is done with the previous
+        // result before asking again. Only used when the extractor has no filter.
+        List<FluidStack> result = drainableScratch;
+        result.clear();
+        IFluidTankProperties[] props = handler.getTankProperties();
+        if (props == null) {
+            return result;
+        }
+        for (IFluidTankProperties p : props) {
+            if (p == null) {
+                continue;
+            }
+            FluidStack contents = p.getContents();
+            if (contents == null || contents.amount <= 0 || !p.canDrain() || !p.canDrainFluidType(contents)) {
+                continue;
+            }
+            boolean dup = false;
+            for (FluidStack seen : result) {
+                if (seen.isFluidEqual(contents)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                result.add(contents.copy());
+            }
+        }
+        return result;
+    }
+
 
     @Override
     public void cleanCache() {
         fluidExtractors = null;
         fluidConsumers = null;
+        negativeCache.clear();
+        handlerCache.clear();
+        consumerPosCache.clear();
+        fluidRotation.clear();
     }
 
     private FluidStack fetchFluid(IFluidHandler handler, boolean simulate, @Nullable FluidStack matcher, int rate) {
@@ -176,18 +316,35 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
     // Returns what could not be filled
     private int insertFluidSimulate(@Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted, @Nonnull IControllerContext context, @Nonnull FluidStack stack) {
+        FLUID_SIMULATE_CALLS.incrementAndGet();
         World world = context.getControllerWorld();
         if (channelMode == ChannelMode.PRIORITY) {
             roundRobinOffset = 0;       // Always start at 0
         }
         int amount = stack.amount;
+        long now = world.getTotalWorldTime();
+        NegRow row = null;
+        if (NEGATIVE_CACHE) {
+            syncLayout();
+            row = negativeCache.get(probe.set(stack));
+            if (row != null && row.until.length != fluidConsumers.size()) {
+                row = null;
+            }
+        }
         for (int j = 0 ; j < fluidConsumers.size() ; j++) {
             int i = (j + roundRobinOffset)  % fluidConsumers.size();
             Pair<SidedConsumer, FluidConnectorSettings> entry = fluidConsumers.get(i);
+            SidedConsumer consumer = entry.getKey();
             FluidConnectorSettings settings = entry.getValue();
 
-            if (settings.getMatcher() == null || settings.getMatcher().equals(stack)) {
-                BlockPos consumerPos = context.findConsumerPosition(entry.getKey().getConsumerId());
+            FLUID_CONSUMER_CHECKS.incrementAndGet();
+            FluidStack consumerMatcher = settings.getMatcher();
+            if (consumerMatcher == null || consumerMatcher.equals(stack)) {
+                if (row != null && now < row.until[i] && row.epoch[i] == consumerEpoch[i]) {
+                    FLUID_CACHE_SKIPS.incrementAndGet();
+                    continue;
+                }
+                BlockPos consumerPos = getCachedConsumerPos(context, consumer.getConsumerId());
                 if (consumerPos != null) {
                     if (!WorldTools.chunkLoaded(world, consumerPos)) {
                         continue;
@@ -199,17 +356,17 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                         continue;
                     }
 
-                    EnumFacing side = entry.getKey().getSide();
+                    EnumFacing side = consumer.getSide();
                     BlockPos pos = consumerPos.offset(side);
-                    TileEntity te = world.getTileEntity(pos);
-                    IFluidHandler handler = getFluidHandlerAt(te, settings.getFacing());
+                    IFluidHandler handler = resolveFluidHandler(world, consumer, pos, settings.getFacing());
                     // @todo report error somewhere?
                     if (handler != null) {
                         int toinsert = Math.min(settings.getRate(), amount);
 
                         Integer count = settings.getMinmax();
                         if (count != null) {
-                            int a = countFluid(handler, settings.getMatcher());
+                            // Without a filter, min/max applies to the fluid being inserted, not to the total.
+                            int a = countFluid(handler, consumerMatcher != null ? consumerMatcher : stack);
                             int caninsert = count-a;
                             if (caninsert <= 0) {
                                 continue;
@@ -222,11 +379,24 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
                         int filled = handler.fill(copy, false);
                         if (filled > 0) {
+                            FLUID_SIMULATED_FILLS.incrementAndGet();
+                            // No rejection of this fluid was live for this consumer (it would
+                            // have been skipped); the real fill bumps its epoch.
                             inserted.add(entry);
                             amount -= filled;
                             if (amount <= 0) {
                                 return 0;
                             }
+                        } else if (NEGATIVE_CACHE) {
+                            if (row == null) {
+                                if (negativeCache.size() >= 4096) {
+                                    negativeCache.clear();
+                                }
+                                row = new NegRow(fluidConsumers.size());
+                                negativeCache.put(probe.frozen(), row);
+                            }
+                            row.until[i] = now + NEGATIVE_CACHE_TTL;
+                            row.epoch[i] = consumerEpoch[i];
                         }
                     }
                 }
@@ -248,19 +418,28 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
     private void insertFluidReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted, @Nonnull FluidStack stack) {
         int amount = stack.amount;
+        World world = context.getControllerWorld();
         for (Pair<SidedConsumer, FluidConnectorSettings> pair : inserted) {
-            BlockPos consumerPosition = context.findConsumerPosition(pair.getKey().getConsumerId());
-            EnumFacing side = pair.getKey().getSide();
+            SidedConsumer consumer = pair.getKey();
+            BlockPos consumerPosition = getCachedConsumerPos(context, consumer.getConsumerId());
+            if (consumerPosition == null) {
+                continue;
+            }
+            EnumFacing side = consumer.getSide();
             FluidConnectorSettings settings = pair.getValue();
             BlockPos pos = consumerPosition.offset(side);
-            TileEntity te = context.getControllerWorld().getTileEntity(pos);
-            IFluidHandler handler = getFluidHandlerAt(te, settings.getFacing());
+            IFluidHandler handler = resolveFluidHandler(world, consumer, pos, settings.getFacing());
+            if (handler == null) {
+                continue;
+            }
 
             int toinsert = Math.min(settings.getRate(), amount);
 
             Integer count = settings.getMinmax();
             if (count != null) {
-                int a = countFluid(handler, settings.getMatcher());
+                // Without a filter, min/max applies to the fluid being inserted, not to the total.
+                FluidStack consumerMatcher = settings.getMatcher();
+                int a = countFluid(handler, consumerMatcher != null ? consumerMatcher : stack);
                 int caninsert = count-a;
                 if (caninsert <= 0) {
                     continue;
@@ -273,6 +452,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
             int filled = handler.fill(copy, true);
             if (filled > 0) {
+                FLUID_REAL_FILLS.incrementAndGet();
+                consumerFilled(consumer);
                 roundRobinOffset = (roundRobinOffset+1) % fluidConsumers.size();
                 amount -= filled;
                 if (amount <= 0) {
@@ -286,6 +467,9 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
     private void updateCache(int channel, IControllerContext context) {
         if (fluidExtractors == null) {
+            handlerCache.clear();
+            consumerPosCache.clear();
+            fluidRotation.clear();
             fluidExtractors = new HashMap<>();
             fluidConsumers = new ArrayList<>();
             Map<SidedConsumer, IConnectorSettings> connectors = context.getConnectors(channel);
@@ -307,6 +491,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
             }
 
             fluidConsumers.sort((o1, o2) -> o2.getRight().getPriority().compareTo(o1.getRight().getPriority()));
+            consumerEpoch = new int[0];
+            syncLayout();
         }
     }
 
@@ -335,6 +521,9 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     @Override
     public void update(Map<String, Object> data) {
         channelMode = ChannelMode.valueOf(((String)data.get(TAG_MODE)).toUpperCase());
+        negativeCache.clear();
+        handlerCache.clear();
+        consumerPosCache.clear();
     }
 
     @Override
@@ -343,13 +532,110 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     }
 
     @Nullable
+    private BlockPos getCachedConsumerPos(IControllerContext context, mcjty.xnet.api.keys.ConsumerId consumerId) {
+        BlockPos cached = consumerPosCache.get(consumerId);
+        if (cached != null) {
+            return cached;
+        }
+        BlockPos resolved = context.findConsumerPosition(consumerId);
+        if (resolved != null) {
+            consumerPosCache.put(consumerId, resolved);
+        }
+        return resolved;
+    }
+
+    @Nullable
+    private IFluidHandler resolveFluidHandler(World world, SidedConsumer consumer, BlockPos targetPos, EnumFacing facing) {
+        long now = world.getTotalWorldTime();
+        CachedFluidHandler cached = handlerCache.get(consumer);
+        if (cached != null && mcjty.xnet.apiimpl.items.inventory.TickClock.isLive(now, cached.expires, HANDLER_CACHE_TTL)
+                && cached.side == facing
+                && cached.te != null && !cached.te.isInvalid() && cached.te.getWorld() == world
+                && cached.handler != null) {
+            FLUID_HANDLER_CACHE_HITS.incrementAndGet();
+            return cached.handler;
+        }
+        FLUID_HANDLER_CACHE_MISSES.incrementAndGet();
+        TileEntity te = world.getTileEntity(targetPos);
+        if (te == null || te.isInvalid()) {
+            handlerCache.remove(consumer);
+            return null;
+        }
+        IFluidHandler handler = getFluidHandlerAt(te, facing);
+        if (handler != null) {
+            handlerCache.put(consumer, new CachedFluidHandler(te, handler, facing, now + HANDLER_CACHE_TTL));
+        } else {
+            handlerCache.remove(consumer);
+        }
+        return handler;
+    }
+
+    private static final class CachedFluidHandler {
+        private final TileEntity te;
+        private final IFluidHandler handler;
+        private final EnumFacing side;
+        private final long expires;
+
+        private CachedFluidHandler(TileEntity te, IFluidHandler handler, EnumFacing side, long expires) {
+            this.te = te;
+            this.handler = handler;
+            this.side = side;
+            this.expires = expires;
+        }
+    }
+
+    @Nullable
     public static IFluidHandler getFluidHandlerAt(@Nullable TileEntity te, EnumFacing intSide) {
         if (te != null && te.hasCapability(CapabilityFluidHandler.FLUID_HANDLER_CAPABILITY, intSide)) {
             IFluidHandler handler = te.getCapability(CapabilityFluidHandler.FLUID_HANDLER_CAPABILITY, intSide);
             if (handler != null) {
-                return handler;
+                // GT machines expose the raw tank from getCapability; a cover (e.g. a FILTERED fluid
+                // regulator) only applies through getCoverCapability. Prefer the cover-aware handler so
+                // XNet does not bypass the cover's filter/import-export restrictions.
+                IFluidHandler covered = CoverCapabilityCompat.getCoverCapability(
+                        te, CapabilityFluidHandler.FLUID_HANDLER_CAPABILITY, intSide);
+                return covered != null ? covered : handler;
             }
         }
         return null;
+    }
+
+    private static final class FluidKey {
+        // Mutable only for the lookup probe (set()); keys stored in the map are frozen().
+        private Fluid fluid;
+        private NBTTagCompound tag;
+        private int hash;
+
+        private FluidKey() {
+        }
+
+        private FluidKey set(FluidStack stack) {
+            this.fluid = stack.getFluid();
+            this.tag = stack.tag;
+            this.hash = 31 * (fluid == null ? 0 : fluid.hashCode()) + (tag == null ? 0 : tag.hashCode());
+            return this;
+        }
+
+        private FluidKey frozen() {
+            FluidKey k = new FluidKey();
+            k.fluid = fluid;
+            k.tag = tag == null ? null : tag.copy();
+            k.hash = hash;
+            return k;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof FluidKey)) return false;
+            FluidKey other = (FluidKey) o;
+            if (hash != other.hash || fluid != other.fluid) return false;
+            return tag == null ? other.tag == null : tag.equals(other.tag);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
     }
 }
