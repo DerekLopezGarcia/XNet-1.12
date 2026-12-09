@@ -106,7 +106,9 @@ public final class DrawerSlotCache {
         Map<ItemKey, SlotInfo> cache = cacheFor(handler);
         SlotInfo cached = cache.get(key);
         if (cached != null && now < cached.expires) {
-            if (validate(handler, cached, stack)) {
+            // A cached slot that has filled up is not an answer: another slot (or an empty
+            // drawer) may still take the item, so rescan instead of returning a full slot.
+            if (validate(handler, cached, stack) && cached.count < cached.capacity) {
                 HITS.incrementAndGet();
                 return cached;
             }
@@ -146,18 +148,18 @@ public final class DrawerSlotCache {
                 if (capacity <= 0) {
                     capacity = inSlot.getCount();
                 }
+                if (inSlot.getCount() >= capacity) {
+                    // This drawer is full, but another drawer of the group may hold the same
+                    // item with room, or be empty: keep looking. The negative cache below is
+                    // only filled when no slot at all can take the item.
+                    FULL_SKIPS.incrementAndGet();
+                    continue;
+                }
                 SlotInfo info = new SlotInfo(slot, inSlot.copy(), false, capacity, inSlot.getCount(), now + CACHE_TTL_NS);
                 if (cache.size() > MAX_ENTRIES_PER_HANDLER) {
                     cache.clear();
                 }
                 cache.put(key, info);
-                if (info.count >= info.capacity) {
-                    // Full drawer holding this item: no free space for it. Negative-cache the
-                    // handler+item so GT simulations are skipped until the TTL or a real insert.
-                    markNegativeForHandler(handler, key, now);
-                    FULL_SKIPS.incrementAndGet();
-                    return null;
-                }
                 return info;
             }
 
