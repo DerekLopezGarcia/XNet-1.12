@@ -64,22 +64,15 @@ public final class StorageDrawersHandler extends GenericItemHandler {
         if (stack.isEmpty()) {
             return true;
         }
+        DrawerSlotCache.Summary summary = DrawerSlotCache.summary(handler);
+        if (summary == null) {
+            return true;
+        }
         DrawerSlotCache.SlotInfo info = DrawerSlotCache.resolve(handler, stack);
         if (info == null) {
-            // No usable slot holds this item. Same checks insert() makes before falling
-            // through to slot 0: locked to another item, or no real slot that could take it.
-            // Only real drawer slots 1..N-1 are checked; upgrades are not handler slots.
-            if (DrawerSlotCache.isLockedToDifferentItem(handler, stack)) {
-                return false;
-            }
-            return DrawerSlotCache.hasFreeRealSlot(handler, stack);
-        }
-        if (info.lockedEmpty) {
-            return false;
-        }
-        if (info.lockedItem != null && !info.lockedItem.isEmpty()
-                && !ItemHandlerHelper.canItemStacksStack(info.lockedItem, stack)) {
-            return false;
+            // No drawer holds (or is locked to) this item with room: only an unlocked empty
+            // drawer can take it.
+            return summary.acceptsNewItem();
         }
         return info.count < info.capacity;
     }
@@ -99,22 +92,10 @@ public final class StorageDrawersHandler extends GenericItemHandler {
         DrawerSlotCache.SlotInfo info = DrawerSlotCache.resolve(handler, stack);
         if (info == null) {
             EMPTY_DRAWER_FALLTHROUGH.incrementAndGet();
-            // Before falling through to the expensive virtual slot 0, check if the
-            // drawer group is locked to a different item. If so, Storage Drawers'
-            // slot 0 will also reject, so skip the scan entirely.
-            if (DrawerSlotCache.isLockedToDifferentItem(handler, stack)) {
-                return stack;
-            }
-            // Also skip if all real slots are occupied (no empty slots).
-            int slots = handler.getSlots();
-            boolean allFull = true;
-            for (int s = 1; s < slots; s++) {
-                if (handler.getStackInSlot(s).isEmpty()) {
-                    allFull = false;
-                    break;
-                }
-            }
-            if (allFull && slots > 1) {
+            // No drawer holds this item with room. Skip Storage Drawers' slot 0 scan when no
+            // unlocked empty drawer exists either (locked to other items, or all full).
+            DrawerSlotCache.Summary summary = DrawerSlotCache.summary(handler);
+            if (summary != null && !summary.acceptsNewItem()) {
                 return stack;
             }
         }
@@ -122,8 +103,6 @@ public final class StorageDrawersHandler extends GenericItemHandler {
             ItemStack remaining = handler.insertItem(info.slot, stack, simulate);
             if (!simulate) {
                 DrawerSlotCache.invalidateNegative(handler);
-                info.count = info.count + (stack.getCount() - remaining.getCount());
-                info.expires = TickClock.now() + DrawerSlotCache.CACHE_TTL;
             }
             if (remaining.getCount() < stack.getCount()) {
                 return remaining;
@@ -132,7 +111,11 @@ public final class StorageDrawersHandler extends GenericItemHandler {
 
         // No existing drawer accepted the item: let Storage Drawers allocate a
         // drawer via its virtual slot 0. This keeps the original semantics.
-        return ItemHandlerHelper.insertItem(handler, stack, simulate);
+        ItemStack remaining = ItemHandlerHelper.insertItem(handler, stack, simulate);
+        if (!simulate && remaining.getCount() != stack.getCount()) {
+            DrawerSlotCache.markDirty(handler); // a drawer may have been allocated
+        }
+        return remaining;
     }
 
     @Override

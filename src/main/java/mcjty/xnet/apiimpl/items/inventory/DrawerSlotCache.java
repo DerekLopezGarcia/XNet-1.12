@@ -81,162 +81,156 @@ public final class DrawerSlotCache {
         return DRAWER_HANDLER_CLASS.matches(handler);
     }
 
-    public static SlotInfo resolve(IItemHandler handler, ItemStack stack) {
-        if (handler == null || stack.isEmpty() || !isDrawerHandler(handler)) {
+    /**
+     * What one drawer handler can take, read in a single pass over its real slots and reused
+     * for every item until it expires (CACHE_TTL) or a real insert marks it dirty. A pipe that
+     * tries ~255 item types against a drawer used to rescan the drawer, by reflection, once per
+     * item; now it is one scan per drawer per second and a map lookup per item.
+     *
+     * Applies the agreed rule: locked empty or locked without item -> nothing; locked to X ->
+     * only X while not full; unlocked empty -> anything; unlocked with X -> only X. "Full" is
+     * the real count against getAcceptingMaxCapacity; upgrades are never handler slots.
+     */
+    static final class Summary {
+        /** Item -> first slot that holds (or is locked to) it with room left. */
+        final Map<ItemKey, SlotInfo> roomy;
+        /** An empty, unlocked drawer slot exists: any item without a roomy slot goes via slot 0. */
+        final boolean anyUnlockedEmpty;
+        /** False when the drawer model could not be read: callers must not reject anything. */
+        final boolean readable;
+        final int slots;
+        final long expires;
+        boolean dirty;
+
+        Summary(Map<ItemKey, SlotInfo> roomy, boolean anyUnlockedEmpty, boolean readable, int slots, long expires) {
+            this.roomy = roomy;
+            this.anyUnlockedEmpty = anyUnlockedEmpty;
+            this.readable = readable;
+            this.slots = slots;
+            this.expires = expires;
+        }
+
+        /** Can this drawer take an item that has no roomy slot? (new drawer via slot 0) */
+        boolean acceptsNewItem() {
+            return !readable || anyUnlockedEmpty;
+        }
+    }
+
+    private static final Map<IItemHandler, Summary> SUMMARIES = new WeakHashMap<>();
+    private static final int MAX_SUMMARIES = 8192;
+    private static final AtomicLong SUMMARY_BUILDS = new AtomicLong();
+
+    /** The handler's summary, rebuilt when expired, dirty or the slot count changed. Null if not a drawer. */
+    @javax.annotation.Nullable
+    static Summary summary(IItemHandler handler) {
+        if (handler == null || !isDrawerHandler(handler)) {
             return null;
         }
         int slots = handler.getSlots();
-        if (slots <= 1) {
-            return null;
-        }
         long now = TickClock.now();
-        ItemKey key = new ItemKey(stack);
-        // Check negative cache first
-        Map<ItemKey, Long> negMap = NEG_CACHE.get(handler);
-        if (negMap != null) {
-            Long negUntil = negMap.get(key);
-            if (negUntil != null) {
-                if (TickClock.isLive(now, negUntil, NEG_CACHE_TTL)) {
-                    NEG_HITS.incrementAndGet();
-                    return null;
-                }
-                negMap.remove(key);
-            }
+        Summary s = SUMMARIES.get(handler);
+        if (s != null && !s.dirty && s.slots == slots && TickClock.isLive(now, s.expires, CACHE_TTL)) {
+            HITS.incrementAndGet();
+            return s;
         }
-        NEG_MISSES.incrementAndGet();
-        Map<ItemKey, SlotInfo> cache = cacheFor(handler);
-        SlotInfo cached = cache.get(key);
-        if (cached != null && TickClock.isLive(now, cached.expires, CACHE_TTL)) {
-            // A cached slot that has filled up is not an answer: another slot (or an empty
-            // drawer) may still take the item, so rescan instead of returning a full slot.
-            if (validate(handler, cached, stack) && cached.count < cached.capacity) {
-                HITS.incrementAndGet();
-                return cached;
-            }
-            cache.remove(key);
-        }
-
         MISSES.incrementAndGet();
+        SUMMARY_BUILDS.incrementAndGet();
+        s = build(handler, slots, now + CACHE_TTL);
+        if (SUMMARIES.size() > MAX_SUMMARIES) {
+            SUMMARIES.clear();
+        }
+        SUMMARIES.put(handler, s);
+        return s;
+    }
+
+    private static Summary build(IItemHandler handler, int slots, long expires) {
+        Map<ItemKey, SlotInfo> roomy = new java.util.HashMap<>();
+        if (slots <= 1) {
+            return new Summary(roomy, false, true, slots, expires);
+        }
         Object handlerGroup = getHandlerGroup(handler);
-        boolean controllerGroup = handlerGroup != null && isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
-        Object singleDrawerGroup = (handlerGroup != null && !controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
+        if (handlerGroup == null) {
+            // Cannot read the drawer model: do not claim it rejects anything.
+            return new Summary(roomy, true, false, slots, expires);
+        }
+        boolean controllerGroup = isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
+        Object singleDrawerGroup = (!controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
                 ? handlerGroup : null;
         if (singleDrawerGroup != null && isLocked(singleDrawerGroup, "LOCK_EMPTY")) {
             LOCK_SKIPS.incrementAndGet();
-            return null;
+            return new Summary(roomy, false, true, slots, expires);
         }
-
-        int lockedPopulatedEmptySlot = -1;
-        ItemStack lockedPopulatedProto = ItemStack.EMPTY;
-        boolean foundEmptyDrawer = false;
-        boolean hasUnlockedEmptyDrawer = false;
-
+        boolean anyUnlockedEmpty = false;
         for (int slot = 1; slot < slots; slot++) {
+            Object group = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : singleDrawerGroup;
+            if (isLocked(group, "LOCK_EMPTY")) {
+                LOCK_SKIPS.incrementAndGet();
+                continue; // accepts nothing
+            }
             ItemStack inSlot = handler.getStackInSlot(slot);
             if (!inSlot.isEmpty()) {
-                if (!ItemHandlerHelper.canItemStacksStack(inSlot, stack)) {
-                    continue;
-                }
-                Object group = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : singleDrawerGroup;
-                if (isLocked(group, "LOCK_EMPTY")) {
-                    LOCK_SKIPS.incrementAndGet();
-                    continue;
-                }
-                // Real drawer capacity (getAcceptingMaxCapacity), not handler.getSlotLimit():
-                // getSlotLimit can be 0 on a full drawer. If the drawer cannot be read,
-                // treat the slot as full (capacity == count) instead of open-ended.
+                // Real capacity (getAcceptingMaxCapacity), never handler.getSlotLimit().
+                // Unreadable capacity: treat the slot as full, as before.
                 int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, inSlot);
                 if (capacity <= 0) {
                     capacity = inSlot.getCount();
                 }
                 if (inSlot.getCount() >= capacity) {
-                    // This drawer is full, but another drawer of the group may hold the same
-                    // item with room, or be empty: keep looking. The negative cache below is
-                    // only filled when no slot at all can take the item.
                     FULL_SKIPS.incrementAndGet();
                     continue;
                 }
-                SlotInfo info = new SlotInfo(slot, inSlot.copy(), false, capacity, inSlot.getCount(), now + CACHE_TTL);
-                if (cache.size() > MAX_ENTRIES_PER_HANDLER) {
-                    cache.clear();
+                ItemKey key = new ItemKey(inSlot);
+                if (!roomy.containsKey(key)) {
+                    roomy.put(key, new SlotInfo(slot, inSlot.copy(), false, capacity, inSlot.getCount(), expires));
                 }
-                cache.put(key, info);
-                return info;
-            }
-
-            // For empty slots, check if they're LOCK_EMPTY (can't accept any item)
-            Object emptyGroup = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : singleDrawerGroup;
-            if (isLocked(emptyGroup, "LOCK_EMPTY")) {
-                LOCK_SKIPS.incrementAndGet();
                 continue;
             }
-
-            if (lockedPopulatedEmptySlot == -1 && handlerGroup != null) {
-                foundEmptyDrawer = true;
-                Object grp = emptyGroup;
-                if (isLocked(grp, "LOCK_EMPTY")) {
-                    // LOCK_EMPTY drawer can't accept any item — don't mark as unlocked
+            ItemStack proto = getLockedPopulatedEmptyPrototype(handlerGroup, controllerGroup, singleDrawerGroup, slot);
+            if (proto.isEmpty()) {
+                if (isLocked(group, "LOCK_POPULATED")) {
+                    LOCK_SKIPS.incrementAndGet(); // locked with no item assigned: accepts nothing
                 } else {
-                    ItemStack proto = getLockedPopulatedEmptyPrototype(handlerGroup, controllerGroup, singleDrawerGroup, slot);
-                    if (proto.isEmpty()) {
-                        if (isLocked(grp, "LOCK_POPULATED")) {
-                            // Locked but with no item assigned: not assignable to any item.
-                            // Must NOT count as an "unlocked empty" drawer (which would block the negative cache).
-                            LOCK_SKIPS.incrementAndGet();
-                        } else {
-                            // Unlocked empty drawer — can accept any item
-                            hasUnlockedEmptyDrawer = true;
-                        }
-                    } else if (!ItemHandlerHelper.canItemStacksStack(proto, stack)) {
-                        // Drawer locked to a different item: never accepts this stack.
-                        LOCK_SKIPS.incrementAndGet();
-                    } else if (ItemHandlerHelper.canItemStacksStack(proto, stack)) {
-                        lockedPopulatedEmptySlot = slot;
-                        lockedPopulatedProto = proto;
-                    }
+                    anyUnlockedEmpty = true; // unlocked empty drawer: accepts anything
                 }
+                continue;
+            }
+            // Empty drawer locked to proto: only proto, up to its capacity.
+            ItemKey key = new ItemKey(proto);
+            if (!roomy.containsKey(key)) {
+                int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, proto);
+                if (capacity <= 0) {
+                    capacity = getDrawerCapacity(handler, handlerGroup, slot, proto);
+                }
+                if (capacity <= 0) {
+                    capacity = Integer.MAX_VALUE;
+                }
+                roomy.put(key, new SlotInfo(slot, proto.copy(), false, capacity, 0, expires));
             }
         }
+        return new Summary(roomy, anyUnlockedEmpty, true, slots, expires);
+    }
 
-        if (lockedPopulatedEmptySlot > 0) {
-            int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup,
-                    lockedPopulatedEmptySlot, lockedPopulatedProto);
-            if (capacity <= 0) {
-                capacity = getDrawerCapacity(handler, handlerGroup, lockedPopulatedEmptySlot, lockedPopulatedProto);
-            }
-            if (capacity <= 0) {
-                capacity = Integer.MAX_VALUE;
-            }
-            SlotInfo info = new SlotInfo(
-                    lockedPopulatedEmptySlot,
-                    lockedPopulatedProto.copy(),
-                    false,
-                    capacity,
-                    0,
-                    now + CACHE_TTL);
-            if (cache.size() > MAX_ENTRIES_PER_HANDLER) {
-                cache.clear();
-            }
-            cache.put(key, info);
-            return info;
+    /**
+     * The slot that holds (or is locked to) this item with room left, from the handler's
+     * summary; null when there is none (the item can only go to an unlocked empty drawer).
+     */
+    public static SlotInfo resolve(IItemHandler handler, ItemStack stack) {
+        if (stack.isEmpty()) {
+            return null;
         }
-        // If no usable slot was found (group is truly full for this item), cache the negative result.
-        // Only cache when there are no unlocked empty drawers (which could accept any item).
-        if (!hasUnlockedEmptyDrawer && lockedPopulatedEmptySlot <= 0) {
-            if (NEG_CACHE.size() > MAX_ENTRIES_PER_HANDLER) {
-                NEG_CACHE.clear();
-            }
-            Map<ItemKey, Long> negMap2 = NEG_CACHE.get(handler);
-            if (negMap2 == null) {
-                negMap2 = new ConcurrentHashMap<>();
-                NEG_CACHE.put(handler, negMap2);
-            }
-            if (negMap2.size() > MAX_ENTRIES_PER_HANDLER) {
-                negMap2.clear();
-            }
-            negMap2.put(key, now + NEG_CACHE_TTL);
+        Summary s = summary(handler);
+        if (s == null || s.roomy.isEmpty()) {
+            return null;
         }
-        return null;
+        return s.roomy.get(ItemKey.lookup(stack));
+    }
+
+    /** A real insert changed the drawer: rebuild its summary on the next call. */
+    static void markDirty(IItemHandler handler) {
+        Summary s = SUMMARIES.get(handler);
+        if (s != null) {
+            s.dirty = true;
+        }
     }
 
     public static boolean isLockedToDifferentItem(IItemHandler handler, ItemStack stack) {
@@ -462,19 +456,21 @@ public final class DrawerSlotCache {
     public static void invalidateNegative(IItemHandler handler) {
         if (handler != null) {
             NEG_CACHE.remove(handler);
+            markDirty(handler);
         }
     }
 
     public static void clearCache() {
         CACHE.clear();
+        SUMMARIES.clear();
         // The negative cache must go too: after a channel change an item stayed blocked for
         // up to NEG_CACHE_TTL even though the channel had been rebuilt.
         NEG_CACHE.clear();
     }
 
     public static String stats() {
-        return "slotHits=" + HITS.get() + " slotMiss=" + MISSES.get() + " lockSkips=" + LOCK_SKIPS.get() +
-                " negHits=" + NEG_HITS.get() + " negMiss=" + NEG_MISSES.get();
+        return "summaryHits=" + HITS.get() + " summaryBuilds=" + SUMMARY_BUILDS.get()
+                + " lockSkips=" + LOCK_SKIPS.get() + " fullSkips=" + FULL_SKIPS.get();
     }
 
     private static boolean validate(IItemHandler handler, SlotInfo info, ItemStack stack) {
@@ -697,10 +693,19 @@ public final class DrawerSlotCache {
         final NBTTagCompound tag;
 
         ItemKey(ItemStack stack) {
+            this(stack, true);
+        }
+
+        private ItemKey(ItemStack stack, boolean copyTag) {
             this.item = stack.getItem();
             this.meta = stack.getMetadata();
             NBTTagCompound source = stack.getTagCompound();
-            this.tag = source == null ? null : source.copy();
+            this.tag = source == null ? null : (copyTag ? source.copy() : source);
+        }
+
+        /** Transient key for a map lookup only: shares the stack's tag, never store it. */
+        static ItemKey lookup(ItemStack stack) {
+            return new ItemKey(stack, false);
         }
 
         @Override
