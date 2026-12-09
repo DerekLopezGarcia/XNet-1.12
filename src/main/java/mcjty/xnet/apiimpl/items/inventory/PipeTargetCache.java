@@ -28,6 +28,10 @@ import java.util.concurrent.atomic.AtomicLong;
  *   - no cover, or a CoverRoboticArm in KEEP_EXACT/TRANSFER_EXACT mode.
  * Anything else returns null and the caller falls back to GT.
  *
+ * Negative results are cached per (handler, item) when the reason depends on the item, and
+ * per handler only when the route itself cannot be bypassed (several routes, unsupported
+ * cover, destination without a bypass-capable handler).
+ *
  * No synchronization: XNet inserts run on the server thread. The value does not
  * reference the handler, so the WeakHashMap key can still be collected.
  */
@@ -43,6 +47,14 @@ final class PipeTargetCache {
     private static final AtomicLong INVALID = new AtomicLong();
     private static final AtomicLong NEGATIVE_HITS = new AtomicLong();
     private static final AtomicLong NEGATIVE_ITEMS = new AtomicLong();
+
+    /**
+     * Returned by resolve() when the route exists but rejects this particular item (route
+     * filter, destination full or locked for it). Only that item is negative-cached; the
+     * handler stays usable for other items.
+     */
+    private static final Target ITEM_REJECTED = new Target(null, null, null, null, null, null,
+            CoverMode.NONE, null, null, 0, 0);
 
     private PipeTargetCache() {
     }
@@ -118,6 +130,10 @@ final class PipeTargetCache {
 
         MISSES.incrementAndGet();
         Target resolved = resolve(handler, stack, now + TTL_NANOS);
+        if (resolved == ITEM_REJECTED) {
+            markNegative(handler, stack);
+            return null;
+        }
         if (resolved != null) {
             if (CACHE.size() > 512) {
                 CACHE.clear();
@@ -217,7 +233,7 @@ final class PipeTargetCache {
             Object route = routes.get(0);
             Object matches = Reflect.invoke(route, "matchesFilters", stack);
             if (!(matches instanceof Boolean) || !((Boolean) matches)) {
-                return null;
+                return ITEM_REJECTED;
             }
 
             Object targetPipe = Reflect.invoke(route, "getTargetPipe");
@@ -241,7 +257,7 @@ final class PipeTargetCache {
             }
             // The destination cannot take this stack (full, locked to another item...): no shortcut.
             if (!inventory.canAccept(destination, stack)) {
-                return null;
+                return ITEM_REJECTED;
             }
 
             Object cover = GtItemPipeHandler.getCover(targetPipe, targetFacing);
