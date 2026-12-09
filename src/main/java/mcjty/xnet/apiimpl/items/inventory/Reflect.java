@@ -8,24 +8,52 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Reflection helpers for optional mod integrations (Storage Drawers, GregTech) without a
  * compile-time dependency. Every lookup is resolved once per (class, name, arity) and cached,
- * including misses, so the hot path never scans a class's methods again.
+ * including misses, so the hot path never scans a class's methods again. Callers must pass
+ * name literals (or other long-lived Strings): the cache key is the String itself.
  */
 final class Reflect {
 
     private static final Object MISSING = new Object();
-    private static final Map<String, Object> METHODS = new ConcurrentHashMap<>();
-    private static final Map<String, Object> FIELDS = new ConcurrentHashMap<>();
+
+    /**
+     * Per-class lookup tables. Keys are the method/field name literals used by the callers, so a
+     * lookup is ClassValue.get + one HashMap.get with a cached String hash: no key is built per
+     * call (building "class#name/argc" strings dominated the profile).
+     */
+    private static final ClassValue<Map<String, Object[]>> METHODS = new ClassValue<Map<String, Object[]>>() {
+        @Override
+        protected Map<String, Object[]> computeValue(Class<?> type) {
+            return new ConcurrentHashMap<>();
+        }
+    };
+    private static final ClassValue<Map<String, Object>> FIELDS = new ClassValue<Map<String, Object>>() {
+        @Override
+        protected Map<String, Object> computeValue(Class<?> type) {
+            return new ConcurrentHashMap<>();
+        }
+    };
+    private static final int MAX_ARGC = 8;
 
     private Reflect() {
     }
 
     static Method method(Class<?> clazz, String name, int argc) throws NoSuchMethodException {
-        String key = clazz.getName() + '#' + name + '/' + argc;
-        Object cached = METHODS.get(key);
+        Map<String, Object[]> byName = METHODS.get(clazz);
+        Object[] byArgc = byName.get(name);
+        if (byArgc == null) {
+            byArgc = new Object[MAX_ARGC + 1];
+            Object[] prev = ((ConcurrentHashMap<String, Object[]>) byName).putIfAbsent(name, byArgc);
+            if (prev != null) {
+                byArgc = prev;
+            }
+        }
+        Object cached = argc <= MAX_ARGC ? byArgc[argc] : null;
         if (cached == null) {
             Method found = find(clazz, name, argc);
             cached = found == null ? MISSING : found;
-            METHODS.put(key, cached);
+            if (argc <= MAX_ARGC) {
+                byArgc[argc] = cached;
+            }
         }
         if (cached == MISSING) {
             throw new NoSuchMethodException(name + " on " + clazz.getName());
@@ -73,8 +101,8 @@ final class Reflect {
     }
 
     static Field field(Class<?> clazz, String name) throws NoSuchFieldException {
-        String key = clazz.getName() + '#' + name;
-        Object cached = FIELDS.get(key);
+        Map<String, Object> byName = FIELDS.get(clazz);
+        Object cached = byName.get(name);
         if (cached == null) {
             Field found = null;
             for (Class<?> c = clazz; c != null && found == null; c = c.getSuperclass()) {
@@ -85,7 +113,7 @@ final class Reflect {
                 }
             }
             cached = found == null ? MISSING : found;
-            FIELDS.put(key, cached);
+            byName.put(name, cached);
         }
         if (cached == MISSING) {
             throw new NoSuchFieldException(name + " on " + clazz.getName());
@@ -103,7 +131,17 @@ final class Reflect {
     /** Cached "is this class (or a superclass) named X" test. */
     static final class ClassMatcher {
         private final String name;
-        private final Map<Class<?>, Boolean> cache = new ConcurrentHashMap<>();
+        private final ClassValue<Boolean> cache = new ClassValue<Boolean>() {
+            @Override
+            protected Boolean computeValue(Class<?> type) {
+                for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+                    if (name.equals(c.getName())) {
+                        return Boolean.TRUE;
+                    }
+                }
+                return Boolean.FALSE;
+            }
+        };
 
         ClassMatcher(String name) {
             this.name = name;
@@ -114,18 +152,7 @@ final class Reflect {
         }
 
         boolean matches(Class<?> clazz) {
-            Boolean cached = cache.get(clazz);
-            if (cached == null) {
-                cached = Boolean.FALSE;
-                for (Class<?> c = clazz; c != null; c = c.getSuperclass()) {
-                    if (name.equals(c.getName())) {
-                        cached = Boolean.TRUE;
-                        break;
-                    }
-                }
-                cache.put(clazz, cached);
-            }
-            return cached;
+            return cache.get(clazz);
         }
     }
 }

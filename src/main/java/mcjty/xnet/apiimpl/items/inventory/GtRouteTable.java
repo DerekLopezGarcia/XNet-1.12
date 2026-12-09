@@ -116,6 +116,14 @@ final class GtRouteTable {
     static GtRouteTable get(IItemHandler handler) {
         try {
             Object net = Reflect.invoke(handler, "getNet");
+            long now = TickClock.now();
+            GtRouteTable cached = TABLES.get(handler);
+            // Hot path: a live table for the same net. Route list changes inside the TTL are
+            // accepted as stale for at most TTL ticks, like cover and destination presence.
+            if (cached != null && cached.net == net && TickClock.isLive(now, cached.expires, TTL)
+                    && !cached.pipe.isInvalid() && cached.destinationsValid()) {
+                return cached;
+            }
             Object pipeObj = Reflect.field(handler, "pipe");
             EnumFacing facing = (EnumFacing) Reflect.invoke(handler, "getFacing");
             if (net == null || !(pipeObj instanceof TileEntity) || facing == null) {
@@ -128,8 +136,7 @@ final class GtRouteTable {
             }
             Object pipePos = Reflect.invoke(pipe, "getPipePos");
             List<?> routeList = (List<?>) Reflect.invoke(net, "getNetData", pipePos, facing);
-            long now = TickClock.now();
-            GtRouteTable table = TABLES.get(handler);
+            GtRouteTable table = cached;
             if (table != null && table.net == net && table.pipe == pipe && table.routeList == routeList
                     && TickClock.isLive(now, table.expires, TTL) && table.destinationsValid()) {
                 return table;
