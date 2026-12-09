@@ -19,6 +19,7 @@ import net.minecraft.util.EnumFacing;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
+import net.minecraftforge.fluids.Fluid;
 import net.minecraftforge.fluids.FluidStack;
 import net.minecraftforge.fluids.capability.CapabilityFluidHandler;
 import net.minecraftforge.fluids.capability.IFluidHandler;
@@ -31,6 +32,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class FluidChannelSettings extends DefaultChannelSettings implements IChannelSettings {
 
@@ -50,6 +52,23 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     // Cache data
     private Map<SidedConsumer, FluidConnectorSettings> fluidExtractors = null;
     private List<Pair<SidedConsumer, FluidConnectorSettings>> fluidConsumers = null;
+
+    private static final boolean NEGATIVE_CACHE = Boolean.parseBoolean(System.getProperty("xnet.negativeCache", "true"));
+    private static final int NEGATIVE_CACHE_TTL = 20;
+    private final Map<SidedConsumer, Map<FluidKey, Long>> negativeCache = new HashMap<>();
+
+    private static final long HANDLER_CACHE_TTL_NS = 5_000_000_000L;
+    private final Map<SidedConsumer, CachedFluidHandler> handlerCache = new HashMap<>();
+    private final Map<mcjty.xnet.api.keys.ConsumerId, BlockPos> consumerPosCache = new HashMap<>();
+
+    // Lightweight counters for /xnetcachestats (reset with /xnetcachestats reset).
+    public static final AtomicLong FLUID_SIMULATE_CALLS = new AtomicLong();
+    public static final AtomicLong FLUID_CONSUMER_CHECKS = new AtomicLong();
+    public static final AtomicLong FLUID_CACHE_SKIPS = new AtomicLong();
+    public static final AtomicLong FLUID_SIMULATED_FILLS = new AtomicLong();
+    public static final AtomicLong FLUID_REAL_FILLS = new AtomicLong();
+    public static final AtomicLong FLUID_HANDLER_CACHE_HITS = new AtomicLong();
+    public static final AtomicLong FLUID_HANDLER_CACHE_MISSES = new AtomicLong();
 
     public ChannelMode getChannelMode() {
         return channelMode;
@@ -103,16 +122,16 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                 continue;
             }
 
-            BlockPos extractorPos = context.findConsumerPosition(entry.getKey().getConsumerId());
+            SidedConsumer consumer = entry.getKey();
+            BlockPos extractorPos = getCachedConsumerPos(context, consumer.getConsumerId());
             if (extractorPos != null) {
-                EnumFacing side = entry.getKey().getSide();
+                EnumFacing side = consumer.getSide();
                 BlockPos pos = extractorPos.offset(side);
                 if (!WorldTools.chunkLoaded(world, pos)) {
                     continue;
                 }
 
-                TileEntity te = world.getTileEntity(pos);
-                IFluidHandler handler = getFluidHandlerAt(te, settings.getFacing());
+                IFluidHandler handler = resolveFluidHandler(world, consumer, pos, settings.getFacing());
                 // @todo report error somewhere?
                 if (handler != null) {
                     if (checkRedstone(world, settings, extractorPos)) {
@@ -168,6 +187,9 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     public void cleanCache() {
         fluidExtractors = null;
         fluidConsumers = null;
+        negativeCache.clear();
+        handlerCache.clear();
+        consumerPosCache.clear();
     }
 
     private FluidStack fetchFluid(IFluidHandler handler, boolean simulate, @Nullable FluidStack matcher, int rate) {
@@ -176,18 +198,38 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
     // Returns what could not be filled
     private int insertFluidSimulate(@Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted, @Nonnull IControllerContext context, @Nonnull FluidStack stack) {
+        FLUID_SIMULATE_CALLS.incrementAndGet();
         World world = context.getControllerWorld();
         if (channelMode == ChannelMode.PRIORITY) {
             roundRobinOffset = 0;       // Always start at 0
         }
         int amount = stack.amount;
+        FluidKey key = null;
         for (int j = 0 ; j < fluidConsumers.size() ; j++) {
             int i = (j + roundRobinOffset)  % fluidConsumers.size();
             Pair<SidedConsumer, FluidConnectorSettings> entry = fluidConsumers.get(i);
+            SidedConsumer consumer = entry.getKey();
             FluidConnectorSettings settings = entry.getValue();
 
+            FLUID_CONSUMER_CHECKS.incrementAndGet();
             if (settings.getMatcher() == null || settings.getMatcher().equals(stack)) {
-                BlockPos consumerPos = context.findConsumerPosition(entry.getKey().getConsumerId());
+                if (NEGATIVE_CACHE) {
+                    if (key == null) {
+                        key = new FluidKey(stack);
+                    }
+                    Map<FluidKey, Long> blocked = negativeCache.get(consumer);
+                    if (blocked != null) {
+                        Long until = blocked.get(key);
+                        if (until != null) {
+                            if (world.getTotalWorldTime() < until) {
+                                FLUID_CACHE_SKIPS.incrementAndGet();
+                                continue;
+                            }
+                            blocked.remove(key);
+                        }
+                    }
+                }
+                BlockPos consumerPos = getCachedConsumerPos(context, consumer.getConsumerId());
                 if (consumerPos != null) {
                     if (!WorldTools.chunkLoaded(world, consumerPos)) {
                         continue;
@@ -199,10 +241,9 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                         continue;
                     }
 
-                    EnumFacing side = entry.getKey().getSide();
+                    EnumFacing side = consumer.getSide();
                     BlockPos pos = consumerPos.offset(side);
-                    TileEntity te = world.getTileEntity(pos);
-                    IFluidHandler handler = getFluidHandlerAt(te, settings.getFacing());
+                    IFluidHandler handler = resolveFluidHandler(world, consumer, pos, settings.getFacing());
                     // @todo report error somewhere?
                     if (handler != null) {
                         int toinsert = Math.min(settings.getRate(), amount);
@@ -222,11 +263,19 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
                         int filled = handler.fill(copy, false);
                         if (filled > 0) {
+                            FLUID_SIMULATED_FILLS.incrementAndGet();
+                            negativeCache.remove(consumer);
                             inserted.add(entry);
                             amount -= filled;
                             if (amount <= 0) {
                                 return 0;
                             }
+                        } else if (NEGATIVE_CACHE) {
+                            if (key == null) {
+                                key = new FluidKey(stack);
+                            }
+                            negativeCache.computeIfAbsent(consumer, k -> new HashMap<>())
+                                    .put(key, world.getTotalWorldTime() + NEGATIVE_CACHE_TTL);
                         }
                     }
                 }
@@ -248,13 +297,20 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
     private void insertFluidReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted, @Nonnull FluidStack stack) {
         int amount = stack.amount;
+        World world = context.getControllerWorld();
         for (Pair<SidedConsumer, FluidConnectorSettings> pair : inserted) {
-            BlockPos consumerPosition = context.findConsumerPosition(pair.getKey().getConsumerId());
-            EnumFacing side = pair.getKey().getSide();
+            SidedConsumer consumer = pair.getKey();
+            BlockPos consumerPosition = getCachedConsumerPos(context, consumer.getConsumerId());
+            if (consumerPosition == null) {
+                continue;
+            }
+            EnumFacing side = consumer.getSide();
             FluidConnectorSettings settings = pair.getValue();
             BlockPos pos = consumerPosition.offset(side);
-            TileEntity te = context.getControllerWorld().getTileEntity(pos);
-            IFluidHandler handler = getFluidHandlerAt(te, settings.getFacing());
+            IFluidHandler handler = resolveFluidHandler(world, consumer, pos, settings.getFacing());
+            if (handler == null) {
+                continue;
+            }
 
             int toinsert = Math.min(settings.getRate(), amount);
 
@@ -273,6 +329,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
             int filled = handler.fill(copy, true);
             if (filled > 0) {
+                FLUID_REAL_FILLS.incrementAndGet();
+                negativeCache.remove(consumer);
                 roundRobinOffset = (roundRobinOffset+1) % fluidConsumers.size();
                 amount -= filled;
                 if (amount <= 0) {
@@ -286,6 +344,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
     private void updateCache(int channel, IControllerContext context) {
         if (fluidExtractors == null) {
+            handlerCache.clear();
+            consumerPosCache.clear();
             fluidExtractors = new HashMap<>();
             fluidConsumers = new ArrayList<>();
             Map<SidedConsumer, IConnectorSettings> connectors = context.getConnectors(channel);
@@ -335,6 +395,9 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     @Override
     public void update(Map<String, Object> data) {
         channelMode = ChannelMode.valueOf(((String)data.get(TAG_MODE)).toUpperCase());
+        negativeCache.clear();
+        handlerCache.clear();
+        consumerPosCache.clear();
     }
 
     @Override
@@ -343,13 +406,94 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     }
 
     @Nullable
+    private BlockPos getCachedConsumerPos(IControllerContext context, mcjty.xnet.api.keys.ConsumerId consumerId) {
+        BlockPos cached = consumerPosCache.get(consumerId);
+        if (cached != null) {
+            return cached;
+        }
+        BlockPos resolved = context.findConsumerPosition(consumerId);
+        if (resolved != null) {
+            consumerPosCache.put(consumerId, resolved);
+        }
+        return resolved;
+    }
+
+    @Nullable
+    private IFluidHandler resolveFluidHandler(World world, SidedConsumer consumer, BlockPos targetPos, EnumFacing facing) {
+        long now = System.nanoTime();
+        CachedFluidHandler cached = handlerCache.get(consumer);
+        if (cached != null && now < cached.expires && cached.side == facing
+                && cached.te != null && !cached.te.isInvalid() && cached.te.getWorld() == world
+                && cached.handler != null) {
+            FLUID_HANDLER_CACHE_HITS.incrementAndGet();
+            return cached.handler;
+        }
+        FLUID_HANDLER_CACHE_MISSES.incrementAndGet();
+        TileEntity te = world.getTileEntity(targetPos);
+        if (te == null || te.isInvalid()) {
+            handlerCache.remove(consumer);
+            return null;
+        }
+        IFluidHandler handler = getFluidHandlerAt(te, facing);
+        if (handler != null) {
+            handlerCache.put(consumer, new CachedFluidHandler(te, handler, facing, now + HANDLER_CACHE_TTL_NS));
+        } else {
+            handlerCache.remove(consumer);
+        }
+        return handler;
+    }
+
+    private static final class CachedFluidHandler {
+        private final TileEntity te;
+        private final IFluidHandler handler;
+        private final EnumFacing side;
+        private final long expires;
+
+        private CachedFluidHandler(TileEntity te, IFluidHandler handler, EnumFacing side, long expires) {
+            this.te = te;
+            this.handler = handler;
+            this.side = side;
+            this.expires = expires;
+        }
+    }
+
+    @Nullable
     public static IFluidHandler getFluidHandlerAt(@Nullable TileEntity te, EnumFacing intSide) {
         if (te != null && te.hasCapability(CapabilityFluidHandler.FLUID_HANDLER_CAPABILITY, intSide)) {
             IFluidHandler handler = te.getCapability(CapabilityFluidHandler.FLUID_HANDLER_CAPABILITY, intSide);
             if (handler != null) {
-                return handler;
+                // GT machines expose the raw tank from getCapability; a cover (e.g. a FILTERED fluid
+                // regulator) only applies through getCoverCapability. Prefer the cover-aware handler so
+                // XNet does not bypass the cover's filter/import-export restrictions.
+                IFluidHandler covered = CoverCapabilityCompat.getCoverCapability(
+                        te, CapabilityFluidHandler.FLUID_HANDLER_CAPABILITY, intSide);
+                return covered != null ? covered : handler;
             }
         }
         return null;
+    }
+
+    private static final class FluidKey {
+        private final Fluid fluid;
+        private final NBTTagCompound tag;
+
+        private FluidKey(FluidStack stack) {
+            this.fluid = stack.getFluid();
+            this.tag = stack.tag == null ? null : stack.tag.copy();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof FluidKey)) return false;
+            FluidKey other = (FluidKey) o;
+            if (fluid != other.fluid) return false;
+            return tag == null ? other.tag == null : tag.equals(other.tag);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * (fluid == null ? 0 : fluid.hashCode()) + (tag == null ? 0 : tag.hashCode());
+        }
     }
 }
