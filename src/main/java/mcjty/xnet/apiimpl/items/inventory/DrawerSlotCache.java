@@ -38,7 +38,9 @@ public final class DrawerSlotCache {
     private static final Map<IItemHandler, Map<ItemKey, SlotInfo>> CACHE = new WeakHashMap<>();
     // Negative cache: handler → item → expiry (when resolve returned null because group is full)
     private static final Map<IItemHandler, Map<ItemKey, Long>> NEG_CACHE = new WeakHashMap<>();
-    private static final long NEG_CACHE_TTL_NS = 5_000_000_000L; // 100 ticks (~5s)
+    // 1 s: the negative cache is not invalidated when items leave the drawer by another route
+    // (players, other pipes), so keep the "full" answer short.
+    private static final long NEG_CACHE_TTL_NS = 1_000_000_000L; // 20 ticks
     private static final AtomicLong NEG_HITS = new AtomicLong();
     private static final AtomicLong NEG_MISSES = new AtomicLong();
 
@@ -467,7 +469,7 @@ public final class DrawerSlotCache {
     public static void clearCache() {
         CACHE.clear();
         // The negative cache must go too: after a channel change an item stayed blocked for
-        // up to NEG_CACHE_TTL_NS (5 s) even though the channel had been rebuilt.
+        // up to NEG_CACHE_TTL_NS even though the channel had been rebuilt.
         NEG_CACHE.clear();
     }
 
