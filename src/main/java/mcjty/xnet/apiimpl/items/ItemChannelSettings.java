@@ -61,7 +61,22 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     // the destination rejected the whole stack, and it is cleared when the channel is rebuilt.
     private static final boolean NEGATIVE_CACHE = Boolean.parseBoolean(System.getProperty("xnet.negativeCache", "true"));
     private static final int NEGATIVE_CACHE_TTL = 20; // ticks
-    private final Map<SidedConsumer, Map<ItemKey, NegEntry>> negativeCache = new HashMap<>();
+    // Laid out per item: one lookup per stack gives the entries of every consumer, indexed by the
+    // consumer's position in itemConsumers. A real insert into a consumer bumps its epoch, which
+    // invalidates all its entries at once (they are dropped lazily when met).
+    private final Map<ItemKey, NegRow> negativeCache = new HashMap<>();
+    private int[] consumerEpoch = new int[0];
+    private final Map<SidedConsumer, Integer> consumerIndex = new HashMap<>();
+    private final ItemKey probe = new ItemKey();
+    private static final int NEGATIVE_CACHE_MAX_ITEMS = 8192;
+
+    private static final class NegRow {
+        NegEntry[] byConsumer;
+
+        NegRow(int consumers) {
+            byConsumer = new NegEntry[consumers];
+        }
+    }
     // After NEGATIVE_CACHE_TTL an entry is re-checked against the destination's content
     // fingerprint: unchanged -> still rejected, extend without simulating. Only after
     // NEGATIVE_CACHE_MAX_AGE (or a changed/unknown fingerprint) is the insert simulated again.
@@ -73,20 +88,46 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         long until;
         final long born;
         final long fingerprint;
+        final int epoch;
 
-        NegEntry(long until, long born, long fingerprint) {
+        NegEntry(long until, long born, long fingerprint, int epoch) {
             this.until = until;
             this.born = born;
             this.fingerprint = fingerprint;
+            this.epoch = epoch;
         }
     }
 
-    private void putNegative(SidedConsumer consumer, ItemKey key, long now, @Nullable InventoryHandler inventory,
-                             @Nullable IItemHandler handler, boolean transientReject) {
+    /** The row for this item, created if needed; sized for the current consumer list. */
+    private NegRow rowFor(@Nullable NegRow row, ItemKey key) {
+        int n = itemConsumers.size();
+        if (row == null) {
+            if (negativeCache.size() >= NEGATIVE_CACHE_MAX_ITEMS) {
+                negativeCache.clear();
+            }
+            row = new NegRow(n);
+            negativeCache.put(key.frozen(), row);
+        } else if (row.byConsumer.length != n) {
+            row.byConsumer = new NegEntry[n];
+        }
+        return row;
+    }
+
+    private NegRow putNegative(@Nullable NegRow row, int idx, ItemKey key, long now, @Nullable InventoryHandler inventory,
+                               @Nullable IItemHandler handler, boolean transientReject) {
         long fp = transientReject || inventory == null || handler == null
                 ? Fingerprints.UNKNOWN : Fingerprints.of(inventory, handler);
-        negativeCache.computeIfAbsent(consumer, k -> new HashMap<>())
-                .put(key.frozen(), new NegEntry(now + NEGATIVE_CACHE_TTL, now, fp));
+        row = rowFor(row, key);
+        row.byConsumer[idx] = new NegEntry(now + NEGATIVE_CACHE_TTL, now, fp, consumerEpoch[idx]);
+        return row;
+    }
+
+    /** A real insert went into this consumer: forget all its rejections. */
+    private void consumerChanged(SidedConsumer consumer) {
+        Integer idx = consumerIndex.get(consumer);
+        if (idx != null && idx < consumerEpoch.length) {
+            consumerEpoch[idx]++;
+        }
     }
 
     /** Is this expired entry still valid because the destination did not change? */
@@ -379,7 +420,20 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         }
         int total = stack.getCount();
         long now = world.getTotalWorldTime();
-        ItemKey key = new ItemKey(stack);
+        if (consumerEpoch.length != itemConsumers.size()) {
+            // Consumer list built elsewhere: start the per-consumer layout afresh.
+            negativeCache.clear();
+            consumerIndex.clear();
+            consumerEpoch = new int[itemConsumers.size()];
+            for (int k = 0; k < itemConsumers.size(); k++) {
+                consumerIndex.put(itemConsumers.get(k).getKey(), k);
+            }
+        }
+        ItemKey key = probe.set(stack);
+        NegRow row = NEGATIVE_CACHE ? negativeCache.get(key) : null;
+        if (row != null && row.byConsumer.length != itemConsumers.size()) {
+            row.byConsumer = new NegEntry[itemConsumers.size()];
+        }
         for (int j = 0 ; j < itemConsumers.size() ; j++) {
             int i = (j + roundRobinOffset) % itemConsumers.size();
             Pair<SidedConsumer, ItemConnectorSettings> entry = itemConsumers.get(i);
@@ -388,11 +442,12 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             CONSUMER_CHECKS.incrementAndGet();
             if (settings.getMatcher().test(stack)) {
                 SidedConsumer consumer = entry.getKey();
-                if (NEGATIVE_CACHE) {
-                    Map<ItemKey, NegEntry> blocked = negativeCache.get(consumer);
-                    if (blocked != null) {
-                        NegEntry ne = blocked.get(key);
-                        if (ne != null) {
+                if (row != null) {
+                    NegEntry ne = row.byConsumer[i];
+                    if (ne != null) {
+                        if (ne.epoch != consumerEpoch[i]) {
+                            row.byConsumer[i] = null;
+                        } else {
                             boolean skip = now < ne.until;
                             if (!skip && stillRejected(consumer, ne, now)) {
                                 ne.until = now + NEGATIVE_CACHE_TTL;
@@ -405,7 +460,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                                 }
                                 continue;
                             }
-                            blocked.remove(key);
+                            row.byConsumer[i] = null;
                         }
                     }
                 }
@@ -476,7 +531,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                                 }
                                 if (NEGATIVE_CACHE) {
                                     // canAccept ignores pipe throughput: not transient.
-                                    putNegative(consumer, key, now, inventory, handler, false);
+                                    row = putNegative(row, i, key, now, inventory, handler, false);
                                 }
                                 continue;
                             } else {
@@ -521,7 +576,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                         if (transientReject) {
                             GtItemPipeHandler.FP_THROUGHPUT.incrementAndGet();
                         }
-                        putNegative(consumer, key, now, resolved.inventory, resolved.handler, transientReject);
+                        row = putNegative(row, i, key, now, resolved.inventory, resolved.handler, transientReject);
                     }
                 }
             }
@@ -576,7 +631,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
 
                 if (actuallyinserted > 0) {
                     REAL_INSERTS.incrementAndGet();
-                    negativeCache.remove(consumer);
+                    consumerChanged(consumer);
                     roundRobinOffset = (roundRobinOffset + 1) % itemConsumers.size();
                     total -= actuallyinserted;
                     if (total <= 0) {
@@ -619,7 +674,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
 
                 if (actuallyinserted > 0) {
                     REAL_INSERTS.incrementAndGet();
-                    negativeCache.remove(consumer);
+                    consumerChanged(consumer);
                     roundRobinOffset = (roundRobinOffset + 1) % itemConsumers.size();
                     total -= actuallyinserted;
                     if (total <= 0) {
@@ -701,6 +756,12 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             }
 
             itemConsumers.sort((o1, o2) -> o2.getRight().getPriority().compareTo(o1.getRight().getPriority()));
+            negativeCache.clear();
+            consumerIndex.clear();
+            consumerEpoch = new int[itemConsumers.size()];
+            for (int k = 0; k < itemConsumers.size(); k++) {
+                consumerIndex.put(itemConsumers.get(k).getKey(), k);
+            }
         }
     }
 
@@ -854,13 +915,13 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
      * Lookups use the stack's tag as is; {@link #frozen()} copies it before it is stored.
      */
     private static final class ItemKey {
-        private final Item item;
-        private final int meta;
+        // Mutable only for the per-channel lookup probe (set()); keys stored in maps are frozen().
+        private Item item;
+        private int meta;
         @Nullable
-        private final NBTTagCompound tag;
+        private NBTTagCompound tag;
 
-        private ItemKey(ItemStack stack) {
-            this(stack.getItem(), stack.getMetadata(), stack.getTagCompound());
+        private ItemKey() {
         }
 
         private ItemKey(Item item, int meta, @Nullable NBTTagCompound tag) {
@@ -869,9 +930,17 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             this.tag = tag;
         }
 
+        /** Reuse this key for a lookup; never store a probe in a map. */
+        private ItemKey set(ItemStack stack) {
+            this.item = stack.getItem();
+            this.meta = stack.getMetadata();
+            this.tag = stack.getTagCompound();
+            return this;
+        }
+
         /** A copy safe to keep in a map even if the original stack's NBT changes later. */
         private ItemKey frozen() {
-            return tag == null ? this : new ItemKey(item, meta, tag.copy());
+            return new ItemKey(item, meta, tag == null ? null : tag.copy());
         }
 
         @Override
