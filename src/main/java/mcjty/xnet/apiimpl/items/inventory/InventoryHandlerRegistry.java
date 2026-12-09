@@ -106,7 +106,11 @@ public final class InventoryHandlerRegistry {
         sb.append(" | negFingerprint: extends=")
                 .append(mcjty.xnet.apiimpl.items.ItemChannelSettings.FINGERPRINT_EXTENDS.get())
                 .append(" changed=")
-                .append(mcjty.xnet.apiimpl.items.ItemChannelSettings.FINGERPRINT_CHANGED.get());
+                .append(mcjty.xnet.apiimpl.items.ItemChannelSettings.FINGERPRINT_CHANGED.get())
+                .append(" | negSummary: skips=")
+                .append(mcjty.xnet.apiimpl.items.ItemChannelSettings.SUMMARY_SKIPS.get())
+                .append(" builds=")
+                .append(mcjty.xnet.apiimpl.items.ItemChannelSettings.SUMMARY_BUILDS.get());
         return sb.toString();
     }
 }

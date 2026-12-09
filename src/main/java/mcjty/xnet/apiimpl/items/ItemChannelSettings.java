@@ -69,9 +69,22 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     private final Map<SidedConsumer, Integer> consumerIndex = new HashMap<>();
     private final ItemKey probe = new ItemKey();
     private static final int NEGATIVE_CACHE_MAX_ITEMS = 8192;
+    private static final boolean ALL_BLOCKED_SUMMARY = Boolean.parseBoolean(System.getProperty("xnet.negativeSummary", "true"));
+    /** Bumped by every real insert and cache reset: invalidates all per-item summaries. */
+    private int channelEpoch;
+    private int[] otherBuf = new int[0];
+    public static final AtomicLong SUMMARY_SKIPS = new AtomicLong();
+    public static final AtomicLong SUMMARY_BUILDS = new AtomicLong();
 
     private static final class NegRow {
         NegEntry[] byConsumer;
+        // Summary of the last full walk for this item that inserted nothing: every consumer was
+        // either filtered out or held a valid rejection (the earliest expiring at allBlockedUntil),
+        // except the consumers in recheck, skipped for other reasons (chunk, redstone, colour,
+        // no handler, count). While it holds, only recheck is walked. Valid for one channelEpoch.
+        long allBlockedUntil = Long.MIN_VALUE;
+        int summaryEpoch;
+        @Nullable int[] recheck;
 
         NegRow(int consumers) {
             byConsumer = new NegEntry[consumers];
@@ -128,6 +141,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         if (idx != null && idx < consumerEpoch.length) {
             consumerEpoch[idx]++;
         }
+        channelEpoch++;
     }
 
     /** Is this expired entry still valid because the destination did not change? */
@@ -434,13 +448,30 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         if (row != null && row.byConsumer.length != itemConsumers.size()) {
             row.byConsumer = new NegEntry[itemConsumers.size()];
         }
-        for (int j = 0 ; j < itemConsumers.size() ; j++) {
-            int i = (j + roundRobinOffset) % itemConsumers.size();
+        int size = itemConsumers.size();
+        int[] only = null;
+        if (ALL_BLOCKED_SUMMARY && row != null && row.recheck != null && row.summaryEpoch == channelEpoch
+                && now < row.allBlockedUntil) {
+            only = row.recheck;
+            SUMMARY_SKIPS.incrementAndGet();
+        }
+        int originalTotal = total;
+        if (otherBuf.length < size) {
+            otherBuf = new int[size];
+        }
+        int nOther = 0;
+        long minUntil = Long.MAX_VALUE;
+        int walk = only == null ? size : only.length;
+        for (int j = 0 ; j < walk ; j++) {
+            int i = only == null ? (j + roundRobinOffset) % size : only[j];
+            boolean decided = true;
+            try {
             Pair<SidedConsumer, ItemConnectorSettings> entry = itemConsumers.get(i);
             ItemConnectorSettings settings = entry.getValue();
 
             CONSUMER_CHECKS.incrementAndGet();
             if (settings.getMatcher().test(stack)) {
+                decided = false;
                 SidedConsumer consumer = entry.getKey();
                 if (row != null) {
                     NegEntry ne = row.byConsumer[i];
@@ -454,6 +485,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                                 skip = true;
                             }
                             if (skip) {
+                                decided = true;
+                                minUntil = Math.min(minUntil, ne.until);
                                 CACHE_SKIPS.incrementAndGet();
                                 if (InsertDebugStats.enabled) {
                                     recordSkip(context, world, consumer, stack, InsertDebugStats.Kind.SKIP_NEGATIVE);
@@ -532,6 +565,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                                 if (NEGATIVE_CACHE) {
                                     // canAccept ignores pipe throughput: not transient.
                                     row = putNegative(row, i, key, now, inventory, handler, false);
+                                    decided = true;
+                                    minUntil = Math.min(minUntil, now + NEGATIVE_CACHE_TTL);
                                 }
                                 continue;
                             } else {
@@ -577,9 +612,25 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                             GtItemPipeHandler.FP_THROUGHPUT.incrementAndGet();
                         }
                         row = putNegative(row, i, key, now, resolved.inventory, resolved.handler, transientReject);
+                        decided = true;
+                        minUntil = Math.min(minUntil, now + NEGATIVE_CACHE_TTL);
                     }
                 }
             }
+            } finally {
+                if (!decided && only == null) {
+                    otherBuf[nOther++] = i;
+                }
+            }
+        }
+        if (ALL_BLOCKED_SUMMARY && NEGATIVE_CACHE && only == null && total == originalTotal && size > 0) {
+            row = rowFor(row, key);
+            row.allBlockedUntil = minUntil == Long.MAX_VALUE ? now + NEGATIVE_CACHE_TTL : minUntil;
+            row.summaryEpoch = channelEpoch;
+            int[] recheck = Arrays.copyOf(otherBuf, nOther);
+            Arrays.sort(recheck);
+            row.recheck = recheck;
+            SUMMARY_BUILDS.incrementAndGet();
         }
         return total;
     }
@@ -770,6 +821,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         itemExtractors = null;
         itemConsumers = null;
         negativeCache.clear();
+        channelEpoch++;
         handlerCache.clear();
         consumerPosCache.clear();
         InventoryHandlerRegistry.clearCaches();
@@ -802,6 +854,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         channelMode = ChannelMode.valueOf(((String)data.get(TAG_MODE)).toUpperCase());
         roundRobinOffset = 0;
         negativeCache.clear();
+        channelEpoch++;
         handlerCache.clear();
         consumerPosCache.clear();
         InventoryHandlerRegistry.clearCaches();
