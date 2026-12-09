@@ -14,6 +14,10 @@ import mcjty.xnet.apiimpl.EnumStringTranslators;
 import mcjty.xnet.api.keys.ConsumerId;
 import mcjty.xnet.api.keys.SidedConsumer;
 import mcjty.xnet.compat.RFToolsSupport;
+import mcjty.xnet.apiimpl.items.inventory.GtItemPipeHandler;
+import mcjty.xnet.apiimpl.items.inventory.InventoryHandler;
+import mcjty.xnet.apiimpl.items.inventory.InventoryHandlerRegistry;
+import mcjty.xnet.apiimpl.items.inventory.StorageDrawersHandler;
 import mcjty.xnet.config.ConfigSetup;
 import mcjty.xnet.setup.ModSetup;
 import net.minecraft.inventory.IInventory;
@@ -84,8 +88,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     public static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong> GT_PIPE_ITEM_COUNTS = new java.util.concurrent.ConcurrentHashMap<>();
     private static final int MAX_TARGET_TRACKING = 256;
     public static final AtomicLong DRAWER_SKIP_MISSES = new AtomicLong();
-    // Diagnostics: empty drawer fallthrough to virtual slot 0
-    public static final AtomicLong EMPTY_DRAWER_FALLTHROUGH = new AtomicLong();
+    // Diagnostics: empty drawer fallthrough to virtual slot 0 (kept here for existing scripts)
+    public static final AtomicLong EMPTY_DRAWER_FALLTHROUGH = StorageDrawersHandler.EMPTY_DRAWER_FALLTHROUGH;
 
 
     public enum ChannelMode {
@@ -413,7 +417,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                                     stack.setCount(toinsert);
                                 }
                             }
-                            if (DrawerAcceptance.shouldSkip(handler, stack)) {
+                            InventoryHandler inventory = resolved.inventory;
+                            if (!inventory.canAccept(handler, stack)) {
                                 DRAWER_SKIP_HITS.incrementAndGet();
                                 if (NEGATIVE_CACHE) {
                                     negativeCache.computeIfAbsent(consumer, k -> new HashMap<>()).put(key, now + NEGATIVE_CACHE_TTL);
@@ -422,32 +427,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                             } else {
                                 DRAWER_SKIP_MISSES.incrementAndGet();
                             }
-                            if (GtPipeDrawerHelper.isGtPipeHandler(handler)) {
-                                GT_PIPE_SIMULATES.incrementAndGet();
-                                // Per-pipe tally: which GT pipes get the most insert simulates.
-                                if (GT_PIPE_TARGET_COUNTS.size() < MAX_TARGET_TRACKING || GT_PIPE_TARGET_COUNTS.containsKey(pos.toString())) {
-                                    GT_PIPE_TARGET_COUNTS.computeIfAbsent(pos.toString(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
-                                }
-                                // Per (pipe, item) tally: separates "filter too wide" from "extractor tries many items".
-                                String pairKey = pos.toString() + "|" + stack.getItem().getRegistryName() + ":" + stack.getMetadata();
-                                if (GT_PIPE_ITEM_COUNTS.size() < MAX_TARGET_TRACKING * 4 || GT_PIPE_ITEM_COUNTS.containsKey(pairKey)) {
-                                    GT_PIPE_ITEM_COUNTS.computeIfAbsent(pairKey, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
-                                }
-                                remaining = GtPipeDrawerHelper.insertItem(handler, stack, true);
-                                if (remaining == null) {
-                                    remaining = ItemHandlerHelper.insertItem(handler, stack, true);
-                                }
-                            } else if (DrawerInsertHelper.isDrawerHandler(handler)) {
-                                DRAWER_SIMULATES.incrementAndGet();
-                                // Track top drawer targets
-                                if (DRAWER_TARGET_COUNTS.size() < MAX_TARGET_TRACKING || DRAWER_TARGET_COUNTS.containsKey(pos.toString())) {
-                                    DRAWER_TARGET_COUNTS.computeIfAbsent(pos.toString(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
-                                }
-                                remaining = DrawerInsertHelper.insertItem(handler, stack, true);
-                            } else {
-                                NORMAL_SIMULATES.incrementAndGet();
-                                remaining = ItemHandlerHelper.insertItem(handler, stack, true);
-                            }
+                            countSimulate(inventory, pos, stack);
+                            remaining = inventory.insert(handler, stack, true);
                         } else {
                             continue;
                         }
@@ -556,17 +537,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                         stack.setCount(toinsert);
                     }
                 }
-                ItemStack remaining;
-                if (GtPipeDrawerHelper.isGtPipeHandler(handler)) {
-                    remaining = GtPipeDrawerHelper.insertItem(handler, stack, false);
-                    if (remaining == null) {
-                        remaining = ItemHandlerHelper.insertItem(handler, stack, false);
-                    }
-                } else if (DrawerInsertHelper.isDrawerHandler(handler)) {
-                    remaining = DrawerInsertHelper.insertItem(handler, stack, false);
-                } else {
-                    remaining = ItemHandlerHelper.insertItem(handler, stack, false);
-                }
+                ItemStack remaining = resolved.inventory.insert(handler, stack, false);
                 int actuallyinserted = toinsert - remaining.getCount();
                 if (count == null) {
                     // If we are not using a count then we restore 'stack' here as that is what
@@ -640,9 +611,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         if (itemExtractors == null) {
             handlerCache.clear();
             consumerPosCache.clear();
-            DrawerInsertHelper.clearCache();
-            DrawerSlotCache.clearCache();
-            DrawerTargetCache.clearCache();
+            InventoryHandlerRegistry.clearCaches();
             itemExtractors = new HashMap<>();
             itemConsumers = new ArrayList<>();
             Map<SidedConsumer, IConnectorSettings> connectors = context.getConnectors(channel);
@@ -673,9 +642,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         negativeCache.clear();
         handlerCache.clear();
         consumerPosCache.clear();
-        DrawerInsertHelper.clearCache();
-        DrawerSlotCache.clearCache();
-        DrawerTargetCache.clearCache();
+        InventoryHandlerRegistry.clearCaches();
     }
 
     @Override
@@ -707,9 +674,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         negativeCache.clear();
         handlerCache.clear();
         consumerPosCache.clear();
-        DrawerInsertHelper.clearCache();
-        DrawerSlotCache.clearCache();
-        DrawerTargetCache.clearCache();
+        InventoryHandlerRegistry.clearCaches();
     }
 
     @Nullable
@@ -729,6 +694,31 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             return new InvWrapper(inventory);
         }
         return null;
+    }
+
+    /** Diagnostics per destination handler type (same counters as before the handler registry). */
+    private static void countSimulate(InventoryHandler inventory, BlockPos pos, ItemStack stack) {
+        String id = inventory.getId();
+        if (GtItemPipeHandler.ID.equals(id)) {
+            GT_PIPE_SIMULATES.incrementAndGet();
+            // Per-pipe tally: which GT pipes get the most insert simulates.
+            if (GT_PIPE_TARGET_COUNTS.size() < MAX_TARGET_TRACKING || GT_PIPE_TARGET_COUNTS.containsKey(pos.toString())) {
+                GT_PIPE_TARGET_COUNTS.computeIfAbsent(pos.toString(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+            }
+            // Per (pipe, item) tally: separates "filter too wide" from "extractor tries many items".
+            String pairKey = pos.toString() + "|" + stack.getItem().getRegistryName() + ":" + stack.getMetadata();
+            if (GT_PIPE_ITEM_COUNTS.size() < MAX_TARGET_TRACKING * 4 || GT_PIPE_ITEM_COUNTS.containsKey(pairKey)) {
+                GT_PIPE_ITEM_COUNTS.computeIfAbsent(pairKey, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+            }
+        } else if (StorageDrawersHandler.ID.equals(id)) {
+            DRAWER_SIMULATES.incrementAndGet();
+            // Track top drawer targets
+            if (DRAWER_TARGET_COUNTS.size() < MAX_TARGET_TRACKING || DRAWER_TARGET_COUNTS.containsKey(pos.toString())) {
+                DRAWER_TARGET_COUNTS.computeIfAbsent(pos.toString(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+            }
+        } else {
+            NORMAL_SIMULATES.incrementAndGet();
+        }
     }
 
     @Nullable
@@ -765,7 +755,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             handlerCache.remove(consumer);
             return null;
         }
-        CachedHandler created = new CachedHandler(te, handler, facing, scanner, now + HANDLER_CACHE_TTL_NS);
+        InventoryHandler inventory = handler == null ? null : InventoryHandlerRegistry.get(te, handler);
+        CachedHandler created = new CachedHandler(te, handler, inventory, facing, scanner, now + HANDLER_CACHE_TTL_NS);
         handlerCache.put(consumer, created);
         return created;
     }
@@ -773,13 +764,16 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     private static final class CachedHandler {
         private final TileEntity te;
         private final IItemHandler handler;
+        /** Handler registered for {@link #handler}; null only for an RFTools storage scanner. */
+        private final InventoryHandler inventory;
         private final EnumFacing side;
         private final boolean storageScanner;
         private final long expires;
 
-        private CachedHandler(TileEntity te, IItemHandler handler, EnumFacing side, boolean storageScanner, long expires) {
+        private CachedHandler(TileEntity te, IItemHandler handler, InventoryHandler inventory, EnumFacing side, boolean storageScanner, long expires) {
             this.te = te;
             this.handler = handler;
+            this.inventory = inventory;
             this.side = side;
             this.storageScanner = storageScanner;
             this.expires = expires;

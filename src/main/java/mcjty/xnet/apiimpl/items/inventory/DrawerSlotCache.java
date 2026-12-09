@@ -1,4 +1,4 @@
-package mcjty.xnet.apiimpl.items;
+package mcjty.xnet.apiimpl.items.inventory;
 
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -41,8 +41,6 @@ public final class DrawerSlotCache {
     private static final long NEG_CACHE_TTL_NS = 5_000_000_000L; // 100 ticks (~5s)
     private static final AtomicLong NEG_HITS = new AtomicLong();
     private static final AtomicLong NEG_MISSES = new AtomicLong();
-    private static final Map<String, Method> METHODS = new ConcurrentHashMap<>();
-    private static final Map<String, Field> FIELDS = new ConcurrentHashMap<>();
 
     private static final AtomicLong HITS = new AtomicLong();
     private static final AtomicLong MISSES = new AtomicLong();
@@ -71,15 +69,15 @@ public final class DrawerSlotCache {
         }
     }
 
+    private static final Reflect.ClassMatcher DRAWER_HANDLER_CLASS = new Reflect.ClassMatcher(DRAWER_HANDLER);
+    private static final Reflect.ClassMatcher DRAWER_TE_CLASS = new Reflect.ClassMatcher(DRAWER_TE);
+    private static final Reflect.ClassMatcher DRAWER_CONTROLLER_CLASS = new Reflect.ClassMatcher(DRAWER_CONTROLLER);
+    private static volatile Object lockEmptyAttr;
+    private static volatile Object lockPopulatedAttr;
+
+    /** The single place that decides whether an IItemHandler is Storage Drawers' DrawerItemHandler. */
     public static boolean isDrawerHandler(IItemHandler handler) {
-        Class<?> clazz = handler.getClass();
-        while (clazz != null) {
-            if (DRAWER_HANDLER.equals(clazz.getName())) {
-                return true;
-            }
-            clazz = clazz.getSuperclass();
-        }
-        return false;
+        return DRAWER_HANDLER_CLASS.matches(handler);
     }
 
     public static SlotInfo resolve(IItemHandler handler, ItemStack stack) {
@@ -385,6 +383,56 @@ public final class DrawerSlotCache {
         return false;
     }
 
+    /**
+     * How many more of {@code stack} the drawer group could take: room left in real slots
+     * holding the item, plus the capacity of empty slots that would accept it (unlocked, or
+     * locked to this item). Upgrades are never handler slots. -1 when the drawer model
+     * cannot be read.
+     */
+    static long freeSpaceFor(IItemHandler handler, ItemStack stack) {
+        Object handlerGroup = getHandlerGroup(handler);
+        if (handlerGroup == null) {
+            return -1;
+        }
+        boolean controllerGroup = isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
+        Object singleDrawerGroup = (!controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
+                ? handlerGroup : null;
+        long free = 0;
+        int slots = handler.getSlots();
+        for (int slot = 1; slot < slots; slot++) {
+            Object group = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : singleDrawerGroup;
+            if (isLocked(group, "LOCK_EMPTY")) {
+                continue;
+            }
+            ItemStack inSlot = handler.getStackInSlot(slot);
+            if (inSlot.isEmpty()) {
+                ItemStack proto = getLockedPopulatedEmptyPrototype(handlerGroup, controllerGroup, singleDrawerGroup, slot);
+                if (proto.isEmpty()) {
+                    if (isLocked(group, "LOCK_POPULATED")) {
+                        continue;
+                    }
+                    int cap = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, stack);
+                    if (cap > 0) {
+                        free += cap;
+                    }
+                } else if (ItemHandlerHelper.canItemStacksStack(proto, stack)) {
+                    int cap = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, proto);
+                    if (cap > 0) {
+                        free += cap;
+                    }
+                }
+                continue;
+            }
+            if (ItemHandlerHelper.canItemStacksStack(inSlot, stack)) {
+                int cap = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, inSlot);
+                if (cap > 0) {
+                    free += Math.max(0, cap - inSlot.getCount());
+                }
+            }
+        }
+        return free;
+    }
+
     /** Negative-cache a handler+item from outside this class (robot arm KEEP_EXACT full). */
     static void markNegativeForStack(IItemHandler handler, ItemStack stack) {
         markNegativeForHandler(handler, new ItemKey(stack), System.nanoTime());
@@ -577,52 +625,6 @@ public final class DrawerSlotCache {
         return handler.getSlotLimit(slot);
     }
 
-    /**
-     * Same rule as resolve(), for DrawerTargetCache: an empty slot whose group is
-     * LOCK_POPULATED with no item registered (proto empty) accepts nothing.
-     * Returns true only when every candidate drawer is in that state, so the
-     * target can be negative-cached. Populated slots are left to resolve().
-     */
-    public static boolean allSlotsLockedWithoutItem(IItemHandler handler) {
-        if (handler == null) {
-            return false;
-        }
-        int slots = handler.getSlots();
-        if (slots <= 1) {
-            return false;
-        }
-        Object handlerGroup;
-        try {
-            // DrawerItemHandler has no public getGroup(); the group is the private field "group".
-            java.lang.reflect.Field f = handler.getClass().getDeclaredField("group");
-            f.setAccessible(true);
-            handlerGroup = f.get(handler);
-        } catch (Throwable ignored) {
-            return false;
-        }
-        if (handlerGroup == null) {
-            return false;
-        }
-        boolean controllerGroup = handlerGroup != null && isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
-        Object singleDrawerGroup = (handlerGroup != null && !controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
-                ? handlerGroup : null;
-        for (int slot = 1; slot < slots; slot++) {
-            ItemStack inSlot = handler.getStackInSlot(slot);
-            if (!inSlot.isEmpty()) {
-                return false;
-            }
-            Object grp = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : singleDrawerGroup;
-            if (grp == null || !isLocked(grp, "LOCK_POPULATED") || isLocked(grp, "LOCK_EMPTY")) {
-                return false;
-            }
-            ItemStack proto = getLockedPopulatedEmptyPrototype(handlerGroup, controllerGroup, singleDrawerGroup, slot);
-            if (!proto.isEmpty()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static boolean isLocked(Object group, String name) {
         if (group == null) {
             return false;
@@ -638,64 +640,46 @@ public final class DrawerSlotCache {
     }
 
     private static Object lockAttribute(String name) throws Exception {
-        Class<?> clazz = Class.forName(LOCK_ATTRIBUTE);
-        Field field = clazz.getField(name);
-        return field.get(null);
+        // LockAttribute is an enum: resolve the two constants once.
+        if ("LOCK_EMPTY".equals(name)) {
+            Object v = lockEmptyAttr;
+            if (v == null) {
+                v = Class.forName(LOCK_ATTRIBUTE).getField(name).get(null);
+                lockEmptyAttr = v;
+            }
+            return v;
+        }
+        if ("LOCK_POPULATED".equals(name)) {
+            Object v = lockPopulatedAttr;
+            if (v == null) {
+                v = Class.forName(LOCK_ATTRIBUTE).getField(name).get(null);
+                lockPopulatedAttr = v;
+            }
+            return v;
+        }
+        return Class.forName(LOCK_ATTRIBUTE).getField(name).get(null);
     }
 
     private static boolean isClass(Class<?> clazz, String name) {
-        while (clazz != null) {
-            if (name.equals(clazz.getName())) {
-                return true;
-            }
-            clazz = clazz.getSuperclass();
+        if (DRAWER_CONTROLLER.equals(name)) {
+            return DRAWER_CONTROLLER_CLASS.matches(clazz);
         }
-        return false;
+        if (DRAWER_TE.equals(name)) {
+            return DRAWER_TE_CLASS.matches(clazz);
+        }
+        return new Reflect.ClassMatcher(name).matches(clazz);
     }
 
     private static Field field(Class<?> clazz, String name) throws Exception {
-        String key = clazz.getName() + '#' + name;
-        Field cached = FIELDS.get(key);
-        if (cached != null) {
-            return cached;
-        }
-        for (Class<?> c = clazz; c != null; c = c.getSuperclass()) {
-            try {
-                Field f = c.getDeclaredField(name);
-                f.setAccessible(true);
-                FIELDS.put(key, f);
-                return f;
-            } catch (NoSuchFieldException ignored) {
-            }
-        }
-        throw new NoSuchFieldException(name + " on " + clazz.getName());
+        return Reflect.field(clazz, name);
     }
 
     private static Method method(Class<?> clazz, String name, Class<?>... params) throws Exception {
-        String key = clazz.getName() + '#' + name + '/' + params.length;
-        Method cached = METHODS.get(key);
-        if (cached != null) {
-            return cached;
-        }
-        Method m = clazz.getDeclaredMethod(name, params);
-        m.setAccessible(true);
-        METHODS.put(key, m);
-        return m;
+        return Reflect.method(clazz, name, params.length);
     }
 
     private static Object invoke(Object target, String name, Object... args) throws Exception {
-        if (target == null) {
-            throw new NullPointerException(name);
-        }
-        for (Class<?> c = target.getClass(); c != null; c = c.getSuperclass()) {
-            for (Method m : c.getDeclaredMethods()) {
-                if (m.getName().equals(name) && m.getParameterCount() == args.length) {
-                    m.setAccessible(true);
-                    return m.invoke(target, args);
-                }
-            }
-        }
-        throw new NoSuchMethodException(name + " on " + target.getClass().getName());
+        return Reflect.invoke(target, name, args);
     }
 
     static final class ItemKey {
