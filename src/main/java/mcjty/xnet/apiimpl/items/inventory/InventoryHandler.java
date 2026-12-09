@@ -73,15 +73,6 @@ public interface InventoryHandler {
     @Nonnull
     ItemStack insert(@Nonnull IItemHandler handler, @Nonnull ItemStack stack, boolean simulate);
 
-    /**
-     * True if a GT item pipe with a single route to this inventory may insert directly
-     * instead of going through GT's pipe simulation. Only for inventories where that is
-     * known to be safe.
-     */
-    default boolean allowsPipeBypass() {
-        return false;
-    }
-
     /** Drop any cached state (channel rebuilt, settings changed). */
     default void clearCache() {
     }

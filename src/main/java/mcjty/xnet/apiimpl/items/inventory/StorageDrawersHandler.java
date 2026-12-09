@@ -136,11 +136,6 @@ public final class StorageDrawersHandler extends GenericItemHandler {
     }
 
     @Override
-    public boolean allowsPipeBypass() {
-        return true;
-    }
-
-    @Override
     public void clearCache() {
         DrawerSlotCache.clearCache();
     }
