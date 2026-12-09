@@ -973,14 +973,31 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         private int meta;
         @Nullable
         private NBTTagCompound tag;
+        private int hash;
 
         private ItemKey() {
         }
 
-        private ItemKey(Item item, int meta, @Nullable NBTTagCompound tag) {
+        private ItemKey(Item item, int meta, @Nullable NBTTagCompound tag, int hash) {
             this.item = item;
             this.meta = meta;
             this.tag = tag;
+            this.hash = hash;
+        }
+
+        /**
+         * Item identity hashes are close together and metas are small: 31*h+meta put many GT
+         * meta items in the same buckets (treeified bins in the profile). Mix the bits instead.
+         */
+        private static int hashOf(Item item, int meta, @Nullable NBTTagCompound tag) {
+            int h = System.identityHashCode(item) * 0x9E3779B9 + meta * 0x85EBCA6B;
+            if (tag != null) {
+                h += tag.hashCode() * 0xC2B2AE35;
+            }
+            h ^= h >>> 16;
+            h *= 0x7FEB352D;
+            h ^= h >>> 15;
+            return h;
         }
 
         /** Reuse this key for a lookup; never store a probe in a map. */
@@ -988,12 +1005,13 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             this.item = stack.getItem();
             this.meta = stack.getMetadata();
             this.tag = stack.getTagCompound();
+            this.hash = hashOf(item, meta, tag);
             return this;
         }
 
         /** A copy safe to keep in a map even if the original stack's NBT changes later. */
         private ItemKey frozen() {
-            return new ItemKey(item, meta, tag == null ? null : tag.copy());
+            return new ItemKey(item, meta, tag == null ? null : tag.copy(), hash);
         }
 
         @Override
@@ -1005,15 +1023,12 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                 return false;
             }
             ItemKey other = (ItemKey) o;
-            return meta == other.meta && item == other.item && Objects.equals(tag, other.tag);
+            return hash == other.hash && meta == other.meta && item == other.item && Objects.equals(tag, other.tag);
         }
 
         @Override
         public int hashCode() {
-            int result = item.hashCode();
-            result = 31 * result + meta;
-            result = 31 * result + (tag != null ? tag.hashCode() : 0);
-            return result;
+            return hash;
         }
     }
 
