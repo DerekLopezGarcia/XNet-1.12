@@ -77,10 +77,13 @@ public final class StorageDrawersHandler extends GenericItemHandler {
         return info.count < info.capacity;
     }
 
-    /** Drawers already answer from a per-drawer summary; no fingerprint (plain TTL). */
+    /**
+     * Real drawer slots 1..N (slot 0 is virtual). Lets a GT pipe whose routes end in drawers
+     * keep its rejections while no drawer changes.
+     */
     @Override
     public long fingerprint(@Nonnull IItemHandler handler) {
-        return Fingerprints.UNKNOWN;
+        return Fingerprints.slots(handler);
     }
 
     @Override
