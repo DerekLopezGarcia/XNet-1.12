@@ -18,6 +18,7 @@ import mcjty.xnet.apiimpl.items.inventory.GtItemPipeHandler;
 import mcjty.xnet.apiimpl.items.inventory.InventoryHandler;
 import mcjty.xnet.apiimpl.items.inventory.InventoryHandlerRegistry;
 import mcjty.xnet.apiimpl.items.inventory.StorageDrawersHandler;
+import mcjty.xnet.apiimpl.items.inventory.TickClock;
 import mcjty.xnet.config.ConfigSetup;
 import mcjty.xnet.setup.ModSetup;
 import net.minecraft.inventory.IInventory;
@@ -63,7 +64,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     // Point 1: avoid resolving the destination TileEntity and IItemHandler
     // (world.getTileEntity, capability dispatch, wrappers) on every insert.
     // Entries are short lived and are cleared when the channel cache is rebuilt.
-    private static final long HANDLER_CACHE_TTL_NS = 5_000_000_000L;
+    private static final long HANDLER_CACHE_TTL = 100; // world ticks (5 s)
     private final Map<SidedConsumer, CachedHandler> handlerCache = new HashMap<>();
     private final Map<ConsumerId, BlockPos> consumerPosCache = new HashMap<>();
 
@@ -745,9 +746,10 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
 
     @Nullable
     private CachedHandler resolveTarget(World world, SidedConsumer consumer, BlockPos targetPos, EnumFacing facing) {
-        long now = System.nanoTime();
+        // World ticks instead of System.nanoTime(): this runs for every consumer on every simulate.
+        long now = world.getTotalWorldTime();
         CachedHandler cached = handlerCache.get(consumer);
-        if (cached != null && now < cached.expires && cached.side == facing
+        if (cached != null && TickClock.isLive(now, cached.expires, HANDLER_CACHE_TTL) && cached.side == facing
                 && cached.te != null && !cached.te.isInvalid() && cached.te.getWorld() == world) {
             HANDLER_CACHE_HITS.incrementAndGet();
             return cached;
@@ -765,7 +767,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             return null;
         }
         InventoryHandler inventory = handler == null ? null : InventoryHandlerRegistry.get(te, handler);
-        CachedHandler created = new CachedHandler(te, handler, inventory, facing, scanner, now + HANDLER_CACHE_TTL_NS);
+        CachedHandler created = new CachedHandler(te, handler, inventory, facing, scanner, now + HANDLER_CACHE_TTL);
         handlerCache.put(consumer, created);
         return created;
     }

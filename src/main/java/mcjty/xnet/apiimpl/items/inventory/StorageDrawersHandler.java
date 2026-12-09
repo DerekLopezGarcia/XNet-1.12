@@ -123,7 +123,7 @@ public final class StorageDrawersHandler extends GenericItemHandler {
             if (!simulate) {
                 DrawerSlotCache.invalidateNegative(handler);
                 info.count = info.count + (stack.getCount() - remaining.getCount());
-                info.expires = System.nanoTime() + DrawerSlotCache.CACHE_TTL_NS;
+                info.expires = TickClock.now() + DrawerSlotCache.CACHE_TTL;
             }
             if (remaining.getCount() < stack.getCount()) {
                 return remaining;

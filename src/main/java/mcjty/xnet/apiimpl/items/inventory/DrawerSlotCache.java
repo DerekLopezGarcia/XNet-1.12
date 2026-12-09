@@ -26,8 +26,8 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class DrawerSlotCache {
 
-    public static final long CACHE_TTL_NS = 1_000_000_000L; // 20 ticks
-    public static final long FULL_TTL_NS = 1_000_000_000L;
+    // TTLs in server ticks (TickClock), 20 ticks = 1 s.
+    public static final long CACHE_TTL = 20;
 
     private static final String DRAWER_HANDLER = "com.jaquadro.minecraft.storagedrawers.capabilities.DrawerItemHandler";
     private static final String DRAWER_TE = "com.jaquadro.minecraft.storagedrawers.block.tile.TileEntityDrawers";
@@ -40,7 +40,7 @@ public final class DrawerSlotCache {
     private static final Map<IItemHandler, Map<ItemKey, Long>> NEG_CACHE = new WeakHashMap<>();
     // 1 s: the negative cache is not invalidated when items leave the drawer by another route
     // (players, other pipes), so keep the "full" answer short.
-    private static final long NEG_CACHE_TTL_NS = 1_000_000_000L; // 20 ticks
+    private static final long NEG_CACHE_TTL = 20; // ticks
     private static final AtomicLong NEG_HITS = new AtomicLong();
     private static final AtomicLong NEG_MISSES = new AtomicLong();
 
@@ -59,7 +59,6 @@ public final class DrawerSlotCache {
         public final int capacity;
         public int count;
         public long expires;
-        public long fullUntil;
 
         SlotInfo(int slot, ItemStack lockedItem, boolean lockedEmpty, int capacity, int count, long expires) {
             this.slot = slot;
@@ -90,14 +89,14 @@ public final class DrawerSlotCache {
         if (slots <= 1) {
             return null;
         }
-        long now = System.nanoTime();
+        long now = TickClock.now();
         ItemKey key = new ItemKey(stack);
         // Check negative cache first
         Map<ItemKey, Long> negMap = NEG_CACHE.get(handler);
         if (negMap != null) {
             Long negUntil = negMap.get(key);
             if (negUntil != null) {
-                if (now < negUntil) {
+                if (TickClock.isLive(now, negUntil, NEG_CACHE_TTL)) {
                     NEG_HITS.incrementAndGet();
                     return null;
                 }
@@ -107,7 +106,7 @@ public final class DrawerSlotCache {
         NEG_MISSES.incrementAndGet();
         Map<ItemKey, SlotInfo> cache = cacheFor(handler);
         SlotInfo cached = cache.get(key);
-        if (cached != null && now < cached.expires) {
+        if (cached != null && TickClock.isLive(now, cached.expires, CACHE_TTL)) {
             // A cached slot that has filled up is not an answer: another slot (or an empty
             // drawer) may still take the item, so rescan instead of returning a full slot.
             if (validate(handler, cached, stack) && cached.count < cached.capacity) {
@@ -157,7 +156,7 @@ public final class DrawerSlotCache {
                     FULL_SKIPS.incrementAndGet();
                     continue;
                 }
-                SlotInfo info = new SlotInfo(slot, inSlot.copy(), false, capacity, inSlot.getCount(), now + CACHE_TTL_NS);
+                SlotInfo info = new SlotInfo(slot, inSlot.copy(), false, capacity, inSlot.getCount(), now + CACHE_TTL);
                 if (cache.size() > MAX_ENTRIES_PER_HANDLER) {
                     cache.clear();
                 }
@@ -214,7 +213,7 @@ public final class DrawerSlotCache {
                     false,
                     capacity,
                     0,
-                    now + CACHE_TTL_NS);
+                    now + CACHE_TTL);
             if (cache.size() > MAX_ENTRIES_PER_HANDLER) {
                 cache.clear();
             }
@@ -235,7 +234,7 @@ public final class DrawerSlotCache {
             if (negMap2.size() > MAX_ENTRIES_PER_HANDLER) {
                 negMap2.clear();
             }
-            negMap2.put(key, now + NEG_CACHE_TTL_NS);
+            negMap2.put(key, now + NEG_CACHE_TTL);
         }
         return null;
     }
@@ -442,7 +441,7 @@ public final class DrawerSlotCache {
 
     /** Negative-cache a handler+item from outside this class (robot arm KEEP_EXACT full). */
     static void markNegativeForStack(IItemHandler handler, ItemStack stack) {
-        markNegativeForHandler(handler, new ItemKey(stack), System.nanoTime());
+        markNegativeForHandler(handler, new ItemKey(stack), TickClock.now());
     }
 
     static void markNegativeForHandler(IItemHandler handler, ItemKey key, long now) {
@@ -457,7 +456,7 @@ public final class DrawerSlotCache {
         if (negMap.size() > MAX_ENTRIES_PER_HANDLER) {
             negMap.clear();
         }
-        negMap.put(key, now + NEG_CACHE_TTL_NS);
+        negMap.put(key, now + NEG_CACHE_TTL);
     }
 
     public static void invalidateNegative(IItemHandler handler) {
@@ -469,7 +468,7 @@ public final class DrawerSlotCache {
     public static void clearCache() {
         CACHE.clear();
         // The negative cache must go too: after a channel change an item stayed blocked for
-        // up to NEG_CACHE_TTL_NS even though the channel had been rebuilt.
+        // up to NEG_CACHE_TTL even though the channel had been rebuilt.
         NEG_CACHE.clear();
     }
 

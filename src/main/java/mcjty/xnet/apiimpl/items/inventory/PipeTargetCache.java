@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 final class PipeTargetCache {
 
-    static final long TTL_NANOS = 1_000_000_000L; // 20 ticks
+    static final long TTL = 20; // ticks (TickClock)
 
     private static final Map<IItemHandler, Target> CACHE = new WeakHashMap<>();
     private static final Map<IItemHandler, Long> NO_TARGET = new WeakHashMap<>();
@@ -99,7 +99,7 @@ final class PipeTargetCache {
         if (handler == null || stack.isEmpty()) {
             return null;
         }
-        long now = System.nanoTime();
+        long now = TickClock.now();
 
         // Item-specific negative cache: the handler has a target, but this
         // item is rejected by the cover/filter, so it will always fall back to GT.
@@ -111,7 +111,7 @@ final class PipeTargetCache {
         // Handler-level negative cache: this handler never resolves to a target.
         Long noTarget = NO_TARGET.get(handler);
         if (noTarget != null) {
-            if (noTarget > now) {
+            if (TickClock.isLive(now, noTarget, TTL)) {
                 NEGATIVE_HITS.incrementAndGet();
                 return null;
             }
@@ -120,7 +120,7 @@ final class PipeTargetCache {
 
         Target cached = CACHE.get(handler);
         if (cached != null) {
-            if (cached.expires > now && validate(cached, stack)) {
+            if (TickClock.isLive(now, cached.expires, TTL) && validate(cached, stack)) {
                 HITS.incrementAndGet();
                 return cached;
             }
@@ -129,7 +129,7 @@ final class PipeTargetCache {
         }
 
         MISSES.incrementAndGet();
-        Target resolved = resolve(handler, stack, now + TTL_NANOS);
+        Target resolved = resolve(handler, stack, now + TTL);
         if (resolved == ITEM_REJECTED) {
             markNegative(handler, stack);
             return null;
@@ -143,7 +143,7 @@ final class PipeTargetCache {
             if (NO_TARGET.size() > 512) {
                 NO_TARGET.clear();
             }
-            NO_TARGET.put(handler, now + TTL_NANOS);
+            NO_TARGET.put(handler, now + TTL);
         }
         return resolved;
     }
@@ -158,7 +158,7 @@ final class PipeTargetCache {
         if (expires == null) {
             return false;
         }
-        if (expires > now) {
+        if (TickClock.isLive(now, expires, TTL)) {
             return true;
         }
         items.remove(key);
@@ -173,7 +173,7 @@ final class PipeTargetCache {
         if (handler == null || stack.isEmpty()) {
             return;
         }
-        long now = System.nanoTime();
+        long now = TickClock.now();
         Map<DrawerSlotCache.ItemKey, Long> items = NEGATIVE.get(handler);
         if (items == null) {
             items = new HashMap<>();
@@ -182,7 +182,7 @@ final class PipeTargetCache {
         if (items.size() > 256) {
             items.clear();
         }
-        items.put(new DrawerSlotCache.ItemKey(stack), now + TTL_NANOS);
+        items.put(new DrawerSlotCache.ItemKey(stack), now + TTL);
         NEGATIVE_ITEMS.incrementAndGet();
     }
 
