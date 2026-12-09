@@ -252,43 +252,46 @@ public final class DrawerSlotCache {
         Object singleDrawerGroup = (handlerGroup != null && !controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
                 ? handlerGroup : null;
 
-        // Check single drawer group
+        // Check single drawer group: "different" only if NO drawer of the block can take the
+        // stack. Every drawer is checked, not just drawer 0: in a 2x2 with cobble in drawer 0 an
+        // empty drawer 1 still accepts anything (unlocked), and in a compacting drawer the
+        // ingot tier accepts ingots even though drawer 0 holds blocks.
         if (singleDrawerGroup != null) {
             if (isLocked(singleDrawerGroup, "LOCK_EMPTY")) {
                 return true; // locked empty → any item is "different"
             }
-            // Stored-item filter: a drawer that already holds an item only accepts that item,
-            // whether or not it is locked. Otherwise the item-type filter is the stored item.
-            try {
-                Object d = invoke(handlerGroup, "getDrawer", 0);
-                if (d != null) {
-                    Object storedObj = invoke(d, "getStoredItemPrototype");
-                    if (storedObj instanceof ItemStack && !((ItemStack) storedObj).isEmpty()
-                            && !ItemHandlerHelper.canItemStacksStack((ItemStack) storedObj, stack)) {
-                        return true; // holds another item → different
-                    }
+            boolean lockedPopulated = isLocked(singleDrawerGroup, "LOCK_POPULATED");
+            boolean anyDrawer = false;
+            boolean anyAccepts = false;
+            for (int slot = 1; slot < slots && !anyAccepts; slot++) {
+                int rawSlot = getRawDrawerSlot(handlerGroup, slot);
+                if (rawSlot < 0) {
+                    continue;
                 }
-            } catch (Throwable ignored) {
-            }
-            if (isLocked(singleDrawerGroup, "LOCK_POPULATED")) {
-                // Get prototype and check if it matches
                 try {
-                    Object drawer = invoke(handlerGroup, "getDrawer", 0);
-                    if (drawer != null) {
-                        Object protoObj = invoke(drawer, "getStoredItemPrototype");
-                        if (protoObj instanceof ItemStack) {
-                            ItemStack proto = (ItemStack) protoObj;
-                            // Locked with no item assigned: accepts nothing (same as LOCK_EMPTY).
-                            if (proto.isEmpty()) {
-                                return true;
-                            }
-                            if (!ItemHandlerHelper.canItemStacksStack(proto, stack)) {
-                                return true; // locked to different item
-                            }
+                    Object drawer = invoke(handlerGroup, "getDrawer", rawSlot);
+                    if (drawer == null) {
+                        continue;
+                    }
+                    anyDrawer = true;
+                    Object protoObj = invoke(drawer, "getStoredItemPrototype");
+                    ItemStack proto = protoObj instanceof ItemStack ? (ItemStack) protoObj : ItemStack.EMPTY;
+                    if (proto.isEmpty()) {
+                        // Empty drawer: accepts anything unless the block is LOCK_POPULATED
+                        // (locked with no item assigned accepts nothing).
+                        if (!lockedPopulated) {
+                            anyAccepts = true;
                         }
+                    } else if (ItemHandlerHelper.canItemStacksStack(proto, stack)) {
+                        anyAccepts = true; // holds (or is locked to) this item
                     }
                 } catch (Throwable ignored) {
+                    // Cannot read this drawer: do not claim the block rejects the stack.
+                    anyAccepts = true;
                 }
+            }
+            if (anyDrawer && !anyAccepts) {
+                return true;
             }
         }
 
