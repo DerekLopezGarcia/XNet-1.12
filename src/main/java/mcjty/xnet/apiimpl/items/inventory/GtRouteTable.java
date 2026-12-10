@@ -95,11 +95,17 @@ final class GtRouteTable {
          * expression), read at table build. UNKNOWN when there is none or it could not be read.
          */
         final long tileFilterState;
+        /**
+         * Saved state of any cover on the target pipe (conveyor, robot arm, filter, shutter):
+         * the live test in mayAcceptType depends only on it. UNKNOWN without a cover.
+         */
+        final long pipeCoverState;
 
         RouteEntry(Object route, int maxPerSecond, Object pipeCover, Object tileCover,
                    TileEntity destTe, IItemHandler dest, InventoryHandler inventory) {
             this.gateState = gateState(pipeCover);
             this.tileFilterState = ITEM_FILTER_COVER.matches(tileCover) ? gateState(tileCover) : Fingerprints.UNKNOWN;
+            this.pipeCoverState = coverState(pipeCover);
             this.route = route;
             this.maxPerSecond = maxPerSecond;
             this.pipeCover = pipeCover;
@@ -170,6 +176,14 @@ final class GtRouteTable {
     /** Hash of a gating pipe cover's saved state, or UNKNOWN when absent or unreadable. */
     static long gateState(@Nullable Object cover) {
         if (cover == null || !PIPE_GATE_COVER.matches(cover)) {
+            return Fingerprints.UNKNOWN;
+        }
+        return coverState(cover);
+    }
+
+    /** Hash of any cover's class and saved state, or UNKNOWN when absent or unreadable. */
+    static long coverState(@Nullable Object cover) {
+        if (cover == null) {
             return Fingerprints.UNKNOWN;
         }
         try {
@@ -406,14 +420,10 @@ final class GtRouteTable {
             }
             sig = Fingerprints.combine(sig, System.identityHashCode(e.destTe));
             if (e.pipeCover != null) {
-                if (PIPE_GATE_COVER.matches(e.pipeCover)) {
-                    if (e.gateState == Fingerprints.UNKNOWN) {
-                        return Fingerprints.UNKNOWN;
-                    }
-                    sig = Fingerprints.combine(sig, e.gateState);
-                } else {
-                    sig = Fingerprints.combine(sig, e.pipeCover.getClass().getName().hashCode());
+                if (e.pipeCoverState == Fingerprints.UNKNOWN) {
+                    return Fingerprints.UNKNOWN;
                 }
+                sig = Fingerprints.combine(sig, e.pipeCoverState);
             }
             if (e.tileCover != null) {
                 if (ITEM_FILTER_COVER.matches(e.tileCover)) {
@@ -454,10 +464,10 @@ final class GtRouteTable {
                 continue;
             }
             if (e.pipeCover != null) {
-                if (!PIPE_GATE_COVER.matches(e.pipeCover)) {
-                    return true;
-                }
-                // Same test as insert(): the filter/shutter cover decides from its own state.
+                // Same test as insert() and GT: the cover's handler wrapper decides from the
+                // cover's own state (filter/shutter; conveyor or robot arm only through their
+                // manual I/O mode). A robot arm's keep/transfer-exact only limits amounts and
+                // still inserts into the destination, so the destination check below applies.
                 testHandler.setStackInSlot(0, stack.copy());
                 try {
                     Object cap = Reflect.invoke(e.pipeCover, "getCapability",
@@ -471,10 +481,9 @@ final class GtRouteTable {
                     testHandler.setStackInSlot(0, ItemStack.EMPTY);
                 }
             }
-            if (e.tileCover != null) {
-                if (!ITEM_FILTER_COVER.matches(e.tileCover)) {
-                    return true; // conveyor, robot arm, ...: they do not filter by type
-                }
+            // Other covers on the destination block (conveyor, robot arm in IMPORT mode) wrap
+            // the handler GT inserts into: the destination check below reads them.
+            if (e.tileCover != null && ITEM_FILTER_COVER.matches(e.tileCover)) {
                 // GT inserts through the handler this cover wraps (ItemHandlerFiltered): it
                 // refuses everything in FILTER_EXTRACT mode, and otherwise whatever the filter
                 // (item list or ore dictionary expression, black/whitelist) does not match.

@@ -55,6 +55,23 @@ public class GenericItemHandler implements InventoryHandler {
     private static final Reflect.ClassMatcher GT_FILTERED =
             new Reflect.ClassMatcher("gregtech.common.covers.CoverItemFilter$ItemHandlerFiltered");
 
+    /** The handler a GT conveyor or robot arm puts in front of a side. */
+    private static final Reflect.ClassMatcher GT_CONVEYOR_WRAPPER =
+            new Reflect.ClassMatcher("gregtech.common.covers.CoverConveyor$CoverableItemHandlerWrapper");
+
+    /** The conveyor/robot arm behind a wrapped handler, or null. */
+    @Nullable
+    private static Object conveyorCover(@Nonnull IItemHandler handler) {
+        if (!GT_CONVEYOR_WRAPPER.matches(handler)) {
+            return null;
+        }
+        try {
+            return Reflect.field(handler, "this$0");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     /** The CoverItemFilter behind a filtered machine handler, or null. */
     @Nullable
     private static Object filterCover(@Nonnull IItemHandler handler) {
@@ -91,6 +108,28 @@ public class GenericItemHandler implements InventoryHandler {
      */
     @Override
     public boolean mayAcceptType(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        Object conveyor = conveyorCover(handler);
+        if (conveyor != null) {
+            // CoverableItemHandlerWrapper.insertItem: EXPORT with manual I/O disabled refuses
+            // everything; manual I/O "filtered" lets only what the cover's filter matches.
+            try {
+                String manual = String.valueOf(Reflect.invoke(conveyor, "getManualImportExportMode"));
+                if ("DISABLED".equals(manual)
+                        && "EXPORT".equals(String.valueOf(Reflect.invoke(conveyor, "getConveyorMode")))) {
+                    return false;
+                }
+                if ("FILTERED".equals(manual)) {
+                    Object container = Reflect.invoke(conveyor, "getItemFilterContainer");
+                    Object match = container == null ? null : Reflect.invoke(container, "testItemStack", stack);
+                    if (match instanceof Boolean && !(Boolean) match) {
+                        return false;
+                    }
+                }
+            } catch (Throwable t) {
+                return true;
+            }
+            handler = unwrap(handler);
+        }
         Object cover = filterCover(handler);
         if (cover != null) {
             try {
@@ -117,9 +156,17 @@ public class GenericItemHandler implements InventoryHandler {
     @Override
     public long typeSignature(@Nonnull IItemHandler handler) {
         long sig = 0;
+        Object conveyor = conveyorCover(handler);
+        if (conveyor != null) {
+            sig = GtRouteTable.coverState(conveyor);
+            if (sig == Fingerprints.UNKNOWN) {
+                return sig;
+            }
+            handler = unwrap(handler);
+        }
         Object cover = filterCover(handler);
         if (cover != null) {
-            sig = GtRouteTable.gateState(cover);
+            sig = Fingerprints.combine(sig, GtRouteTable.gateState(cover));
             if (sig == Fingerprints.UNKNOWN) {
                 return sig;
             }
