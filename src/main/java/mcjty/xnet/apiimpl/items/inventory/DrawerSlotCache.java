@@ -177,60 +177,39 @@ public final class DrawerSlotCache {
             return new Summary(roomy, types, true, false, slots, expires);
         }
         boolean controllerGroup = isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
-        Object singleDrawerGroup = (!controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
-                ? handlerGroup : null;
-        if (singleDrawerGroup != null && isLocked(singleDrawerGroup, "LOCK_EMPTY")) {
-            LOCK_SKIPS.incrementAndGet();
-            return new Summary(roomy, types, false, true, slots, expires);
-        }
+        Object singleDrawerGroup = !controllerGroup ? handlerGroup : null;
         boolean anyUnlockedEmpty = false;
         for (int slot = 1; slot < slots; slot++) {
-            Object group = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : singleDrawerGroup;
-            if (isLocked(group, "LOCK_EMPTY")) {
-                LOCK_SKIPS.incrementAndGet();
-                continue; // accepts nothing
+            ItemStack accepted = slotAccepts(handler, handlerGroup, controllerGroup, slot);
+            if (accepted == null) {
+                LOCK_SKIPS.incrementAndGet(); // locked (or disabled) with no item: accepts nothing
+                continue;
+            }
+            if (accepted.isEmpty()) {
+                anyUnlockedEmpty = true; // unlocked empty drawer, or one we cannot read: anything
+                continue;
+            }
+            ItemKey key = new ItemKey(accepted);
+            types.add(key);
+            if (roomy.containsKey(key)) {
+                continue;
             }
             ItemStack inSlot = handler.getStackInSlot(slot);
-            if (!inSlot.isEmpty()) {
-                ItemKey key = new ItemKey(inSlot);
-                types.add(key);
-                // Real capacity (getAcceptingMaxCapacity), never handler.getSlotLimit().
-                // Unreadable capacity: treat the slot as full, as before.
-                int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, inSlot);
-                if (capacity <= 0) {
-                    capacity = inSlot.getCount();
-                }
-                if (inSlot.getCount() >= capacity) {
-                    FULL_SKIPS.incrementAndGet();
-                    continue;
-                }
-                if (!roomy.containsKey(key)) {
-                    roomy.put(key, new SlotInfo(slot, inSlot.copy(), false, capacity, inSlot.getCount(), expires));
-                }
+            int count = inSlot.isEmpty() ? 0 : inSlot.getCount();
+            // Real capacity (getAcceptingMaxCapacity), never handler.getSlotLimit().
+            int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, accepted);
+            if (capacity <= 0) {
+                // Unreadable: a populated slot counts as full (as before), an empty one is open.
+                capacity = count > 0 ? count : getDrawerCapacity(handler, handlerGroup, slot, accepted);
+            }
+            if (capacity <= 0) {
+                capacity = Integer.MAX_VALUE;
+            }
+            if (count >= capacity) {
+                FULL_SKIPS.incrementAndGet();
                 continue;
             }
-            ItemStack proto = getLockedPopulatedEmptyPrototype(handlerGroup, controllerGroup, singleDrawerGroup, slot);
-            if (proto.isEmpty()) {
-                if (isLocked(group, "LOCK_POPULATED")) {
-                    LOCK_SKIPS.incrementAndGet(); // locked with no item assigned: accepts nothing
-                } else {
-                    anyUnlockedEmpty = true; // unlocked empty drawer: accepts anything
-                }
-                continue;
-            }
-            // Empty drawer locked to proto: only proto, up to its capacity.
-            ItemKey key = new ItemKey(proto);
-            types.add(key);
-            if (!roomy.containsKey(key)) {
-                int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, proto);
-                if (capacity <= 0) {
-                    capacity = getDrawerCapacity(handler, handlerGroup, slot, proto);
-                }
-                if (capacity <= 0) {
-                    capacity = Integer.MAX_VALUE;
-                }
-                roomy.put(key, new SlotInfo(slot, proto.copy(), false, capacity, 0, expires));
-            }
+            roomy.put(key, new SlotInfo(slot, accepted.copy(), false, capacity, count, expires));
         }
         return new Summary(roomy, types, anyUnlockedEmpty, true, slots, expires);
     }
@@ -271,96 +250,20 @@ public final class DrawerSlotCache {
             return false;
         }
         boolean controllerGroup = isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
-        Object singleDrawerGroup = (handlerGroup != null && !controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
-                ? handlerGroup : null;
-
-        // Check single drawer group: "different" only if NO drawer of the block can take the
-        // stack. Every drawer is checked, not just drawer 0: in a 2x2 with cobble in drawer 0 an
-        // empty drawer 1 still accepts anything (unlocked), and in a compacting drawer the
-        // ingot tier accepts ingots even though drawer 0 holds blocks.
-        if (singleDrawerGroup != null) {
-            if (isLocked(singleDrawerGroup, "LOCK_EMPTY")) {
-                return true; // locked empty → any item is "different"
+        // "Different" only if NO drawer of the block or controller can take the stack (every
+        // drawer is checked: in a 2x2 an empty unlocked drawer 1 still takes anything).
+        boolean anyDrawer = false;
+        for (int slot = 1; slot < slots; slot++) {
+            ItemStack accepted = slotAccepts(handler, handlerGroup, controllerGroup, slot);
+            anyDrawer = true;
+            if (accepted == null) {
+                continue;
             }
-            boolean lockedPopulated = isLocked(singleDrawerGroup, "LOCK_POPULATED");
-            boolean anyDrawer = false;
-            boolean anyAccepts = false;
-            for (int slot = 1; slot < slots && !anyAccepts; slot++) {
-                int rawSlot = getRawDrawerSlot(handlerGroup, slot);
-                if (rawSlot < 0) {
-                    continue;
-                }
-                try {
-                    Object drawer = invoke(handlerGroup, "getDrawer", rawSlot);
-                    if (drawer == null) {
-                        continue;
-                    }
-                    anyDrawer = true;
-                    Object protoObj = invoke(drawer, "getStoredItemPrototype");
-                    ItemStack proto = protoObj instanceof ItemStack ? (ItemStack) protoObj : ItemStack.EMPTY;
-                    if (proto.isEmpty()) {
-                        // Empty drawer: accepts anything unless the block is LOCK_POPULATED
-                        // (locked with no item assigned accepts nothing).
-                        if (!lockedPopulated) {
-                            anyAccepts = true;
-                        }
-                    } else if (ItemHandlerHelper.canItemStacksStack(proto, stack)) {
-                        anyAccepts = true; // holds (or is locked to) this item
-                    }
-                } catch (Throwable ignored) {
-                    // Cannot read this drawer: do not claim the block rejects the stack.
-                    anyAccepts = true;
-                }
-            }
-            if (anyDrawer && !anyAccepts) {
-                return true;
+            if (accepted.isEmpty() || ItemHandlerHelper.canItemStacksStack(accepted, stack)) {
+                return false;
             }
         }
-
-        // Check controller group: if ALL drawer groups are locked to different items
-        if (controllerGroup) {
-            boolean allLockedDifferent = true;
-            boolean hasAnyGroup = false;
-            for (int slot = 1; slot < slots; slot++) {
-                Object group = getControllerGroupForSlot(handlerGroup, slot);
-                if (group == null) {
-                    continue;
-                }
-                hasAnyGroup = true;
-                if (isLocked(group, "LOCK_EMPTY")) {
-                    continue; // locked empty → different
-                }
-                if (isLocked(group, "LOCK_POPULATED")) {
-                    try {
-                        int rawSlot = getRawDrawerSlot(handlerGroup, slot);
-                        if (rawSlot >= 0) {
-                            Object drawer = invoke(handlerGroup, "getDrawer", rawSlot);
-                            if (drawer != null) {
-                                Object protoObj = invoke(drawer, "getStoredItemPrototype");
-                                if (protoObj instanceof ItemStack) {
-                                    ItemStack proto = (ItemStack) protoObj;
-                                    // LOCK_POPULATED with no item assigned accepts nothing: counts as "different".
-                                    if (!proto.isEmpty() && ItemHandlerHelper.canItemStacksStack(proto, stack)) {
-                                        allLockedDifferent = false; // at least one group accepts
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                    continue; // locked populated, didn't match → different
-                }
-                // Not locked → can accept
-                allLockedDifferent = false;
-                break;
-            }
-            if (hasAnyGroup && allLockedDifferent) {
-                return true;
-            }
-        }
-
-        return false;
+        return anyDrawer;
     }
 
     /**
@@ -376,33 +279,25 @@ public final class DrawerSlotCache {
             return true;
         }
         boolean controllerGroup = isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
-        Object singleDrawerGroup = (!controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
-                ? handlerGroup : null;
+        Object singleDrawerGroup = !controllerGroup ? handlerGroup : null;
         for (int slot = 1; slot < slots; slot++) {
-            Object group = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : singleDrawerGroup;
-            if (isLocked(group, "LOCK_EMPTY")) {
-                continue; // accepts nothing
+            ItemStack accepted = slotAccepts(handler, handlerGroup, controllerGroup, slot);
+            if (accepted == null) {
+                continue; // locked with no item: accepts nothing
+            }
+            if (accepted.isEmpty()) {
+                return true; // unlocked empty drawer
+            }
+            if (!ItemHandlerHelper.canItemStacksStack(accepted, stack)) {
+                continue;
             }
             ItemStack inSlot = handler.getStackInSlot(slot);
             if (inSlot.isEmpty()) {
-                ItemStack proto = getLockedPopulatedEmptyPrototype(handlerGroup, controllerGroup, singleDrawerGroup, slot);
-                if (proto.isEmpty()) {
-                    // Locked with no item assigned accepts nothing; only an unlocked empty drawer is free.
-                    if (isLocked(group, "LOCK_POPULATED")) {
-                        continue;
-                    }
-                    return true; // unlocked empty drawer
-                }
-                if (ItemHandlerHelper.canItemStacksStack(proto, stack)) {
-                    return true; // locked to this item
-                }
-                continue; // locked to another item
+                return true; // empty drawer kept for this item
             }
-            if (ItemHandlerHelper.canItemStacksStack(inSlot, stack)) {
-                int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, inSlot);
-                if (capacity <= 0 || inSlot.getCount() < capacity) {
-                    return true; // same item with room
-                }
+            int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, inSlot);
+            if (capacity <= 0 || inSlot.getCount() < capacity) {
+                return true; // same item with room
             }
         }
         return false;
@@ -420,39 +315,28 @@ public final class DrawerSlotCache {
             return -1;
         }
         boolean controllerGroup = isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
-        Object singleDrawerGroup = (!controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
-                ? handlerGroup : null;
+        Object singleDrawerGroup = !controllerGroup ? handlerGroup : null;
         long free = 0;
         int slots = handler.getSlots();
         for (int slot = 1; slot < slots; slot++) {
-            Object group = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : singleDrawerGroup;
-            if (isLocked(group, "LOCK_EMPTY")) {
+            ItemStack accepted = slotAccepts(handler, handlerGroup, controllerGroup, slot);
+            if (accepted == null) {
+                continue;
+            }
+            if (accepted.isEmpty()) {
+                int cap = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, stack);
+                if (cap > 0) {
+                    free += cap;
+                }
+                continue;
+            }
+            if (!ItemHandlerHelper.canItemStacksStack(accepted, stack)) {
                 continue;
             }
             ItemStack inSlot = handler.getStackInSlot(slot);
-            if (inSlot.isEmpty()) {
-                ItemStack proto = getLockedPopulatedEmptyPrototype(handlerGroup, controllerGroup, singleDrawerGroup, slot);
-                if (proto.isEmpty()) {
-                    if (isLocked(group, "LOCK_POPULATED")) {
-                        continue;
-                    }
-                    int cap = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, stack);
-                    if (cap > 0) {
-                        free += cap;
-                    }
-                } else if (ItemHandlerHelper.canItemStacksStack(proto, stack)) {
-                    int cap = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, proto);
-                    if (cap > 0) {
-                        free += cap;
-                    }
-                }
-                continue;
-            }
-            if (ItemHandlerHelper.canItemStacksStack(inSlot, stack)) {
-                int cap = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, inSlot);
-                if (cap > 0) {
-                    free += Math.max(0, cap - inSlot.getCount());
-                }
+            int cap = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, accepted);
+            if (cap > 0) {
+                free += Math.max(0, cap - (inSlot.isEmpty() ? 0 : inSlot.getCount()));
             }
         }
         return free;
@@ -487,6 +371,7 @@ public final class DrawerSlotCache {
 
     public static void clearCache() {
         CACHE.clear();
+        ATTRIBUTES.clear();
         SUMMARIES.clear();
         // The negative cache must go too: after a channel change an item stayed blocked for
         // up to NEG_CACHE_TTL even though the channel had been rebuilt.
@@ -523,8 +408,7 @@ public final class DrawerSlotCache {
             return false;
         }
         boolean controllerGroup = isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
-        Object singleDrawerGroup = (!controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
-                ? handlerGroup : null;
+        Object singleDrawerGroup = !controllerGroup ? handlerGroup : null;
         ItemStack proto = getLockedPopulatedEmptyPrototype(handlerGroup, controllerGroup, singleDrawerGroup, info.slot);
         if (proto.isEmpty() || !ItemHandlerHelper.canItemStacksStack(proto, stack)) {
             return false;
@@ -579,6 +463,53 @@ public final class DrawerSlotCache {
         return -1;
     }
 
+    /**
+     * What one real slot accepts, as Storage Drawers decides it (DrawerData.canItemBeStored):
+     * a drawer that holds or keeps an item (its stored prototype) takes only that item; an
+     * empty drawer with no item takes anything unless it is locked. Returns the item it
+     * accepts, {@link ItemStack#EMPTY} for "anything" (also when it cannot be read, or the
+     * drawer converts by ore dictionary), or null for "nothing": a locked empty drawer with no
+     * item assigned (agreed rule: either lock counts), or a disabled drawer.
+     *
+     * The lock keys set LOCK_EMPTY and LOCK_POPULATED together, so a locked drawer that holds
+     * an item still takes that item: the lock only matters when no item is assigned.
+     */
+    @javax.annotation.Nullable
+    static ItemStack slotAccepts(IItemHandler handler, Object handlerGroup, boolean controllerGroup, int slot) {
+        Object group = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : handlerGroup;
+        if (group != null && isDictConvertible(group)) {
+            return ItemStack.EMPTY; // ore dictionary conversion: equivalents match too
+        }
+        ItemStack inSlot = handler.getStackInSlot(slot);
+        if (!inSlot.isEmpty()) {
+            return inSlot;
+        }
+        int rawSlot = getRawDrawerSlot(handlerGroup, slot);
+        if (rawSlot < 0) {
+            return ItemStack.EMPTY;
+        }
+        try {
+            Object drawer = invoke(handlerGroup, "getDrawer", rawSlot);
+            if (drawer == null) {
+                return ItemStack.EMPTY;
+            }
+            Object enabled = invoke(drawer, "isEnabled");
+            if (enabled instanceof Boolean && !((Boolean) enabled)) {
+                return null;
+            }
+            Object protoObj = invoke(drawer, "getStoredItemPrototype");
+            if (protoObj instanceof ItemStack && !((ItemStack) protoObj).isEmpty()) {
+                return (ItemStack) protoObj;
+            }
+        } catch (Throwable ignored) {
+            return ItemStack.EMPTY;
+        }
+        if (isLocked(group, "LOCK_EMPTY") || isLocked(group, "LOCK_POPULATED")) {
+            return null;
+        }
+        return ItemStack.EMPTY;
+    }
+
     private static ItemStack getLockedPopulatedEmptyPrototype(Object handlerGroup, boolean controllerGroup, Object singleDrawerGroup, int slot) {
         try {
             int rawSlot = getRawDrawerSlot(handlerGroup, slot);
@@ -586,7 +517,7 @@ public final class DrawerSlotCache {
                 return ItemStack.EMPTY;
             }
             Object group = controllerGroup ? getControllerGroupForSlot(handlerGroup, slot) : singleDrawerGroup;
-            if (group == null || isLocked(group, "LOCK_EMPTY") || !isLocked(group, "LOCK_POPULATED")) {
+            if (group == null) {
                 return ItemStack.EMPTY;
             }
             Object drawer = invoke(handlerGroup, "getDrawer", rawSlot);
@@ -660,13 +591,74 @@ public final class DrawerSlotCache {
             return false;
         }
         try {
-            Object attributes = invoke(group, "getDrawerAttributes");
+            Object attributes = attributesOf(group);
+            if (attributes == null) {
+                return false;
+            }
             Object lock = lockAttribute(name);
             Object result = invoke(attributes, "isItemLocked", lock);
             return result instanceof Boolean && (Boolean) result;
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static boolean isDictConvertible(Object group) {
+        try {
+            Object attributes = attributesOf(group);
+            Object r = attributes == null ? null : invoke(attributes, "isDictConvertible");
+            return r instanceof Boolean && (Boolean) r;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static final Map<Object, Object> ATTRIBUTES = new WeakHashMap<>();
+    private static volatile Object attributesCapability;
+
+    /**
+     * The IDrawerAttributes of a drawer group. In Storage Drawers 5.5.3 the group behind a
+     * DrawerItemHandler (and each group a controller returns) is the block's inner group
+     * object, which has no getDrawerAttributes(): ask it for DRAWER_ATTRIBUTES_CAPABILITY as
+     * the controller itself does, falling back to the owning tile entity. Null if unreadable.
+     */
+    @javax.annotation.Nullable
+    private static Object attributesOf(Object group) {
+        Object a = ATTRIBUTES.get(group);
+        if (a != null) {
+            return a;
+        }
+        try {
+            a = invoke(group, "getDrawerAttributes");
+        } catch (Throwable ignored) {
+        }
+        if (a == null) {
+            try {
+                Object cap = attributesCapability;
+                if (cap == null) {
+                    cap = Class.forName(DRAWER_CONTROLLER).getField("DRAWER_ATTRIBUTES_CAPABILITY").get(null);
+                    attributesCapability = cap;
+                }
+                if (cap != null) {
+                    a = invoke(group, "getCapability", cap, null);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (a == null) {
+            try {
+                Object owner = Reflect.field(group, "this$0");
+                a = owner == null ? null : invoke(owner, "getDrawerAttributes");
+            } catch (Throwable ignored) {
+            }
+        }
+        if (a != null) {
+            if (ATTRIBUTES.size() > MAX_SUMMARIES) {
+                ATTRIBUTES.clear();
+            }
+            ATTRIBUTES.put(group, a);
+        }
+        return a;
     }
 
     private static Object lockAttribute(String name) throws Exception {
