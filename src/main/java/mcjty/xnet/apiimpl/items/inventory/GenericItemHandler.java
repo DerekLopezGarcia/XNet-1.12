@@ -30,6 +30,37 @@ public class GenericItemHandler implements InventoryHandler {
         return Integer.MIN_VALUE;
     }
 
+    /** GregTech's machine inventory: inserts go to its import handler, extracts to its export one. */
+    private static final Reflect.ClassMatcher GT_PROXY =
+            new Reflect.ClassMatcher("gregtech.api.capability.impl.ItemHandlerProxy");
+
+    /**
+     * True for an inventory that refuses every insert: a GregTech ItemHandlerProxy whose import
+     * side has no slots (output buses and hatches, export-only machines). GT routes still list
+     * them, so without this one output bus made a whole pipe "accepts anything".
+     */
+    static boolean insertsNothing(@Nonnull IItemHandler handler) {
+        if (!GT_PROXY.matches(handler)) {
+            return false;
+        }
+        try {
+            Object insert = Reflect.field(handler, "insertHandler");
+            return insert instanceof IItemHandler && ((IItemHandler) insert).getSlots() == 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    @Override
+    public boolean mayAcceptType(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        return !insertsNothing(handler);
+    }
+
+    @Override
+    public long typeSignature(@Nonnull IItemHandler handler) {
+        return insertsNothing(handler) ? 1 : 0;
+    }
+
     @Override
     public boolean canHandle(@Nullable TileEntity te, @Nonnull IItemHandler handler) {
         return true;

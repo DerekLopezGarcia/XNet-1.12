@@ -488,8 +488,8 @@ final class GtRouteTable {
                     continue;
                 }
             }
-            InventoryHandler inv = e.inventory;
-            if (inv == null || inv instanceof GtItemPipeHandler || inv.mayAcceptType(e.dest, stack)) {
+            InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
+            if (inv instanceof GtItemPipeHandler || inv.mayAcceptType(e.dest, stack)) {
                 return true;
             }
         }
