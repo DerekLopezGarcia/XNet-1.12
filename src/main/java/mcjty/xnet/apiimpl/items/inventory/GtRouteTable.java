@@ -56,6 +56,8 @@ final class GtRouteTable {
     private static final Map<IItemHandler, GtRouteTable> TABLES = new WeakHashMap<>();
 
     private static final Reflect.ClassMatcher ROBOT_ARM = new Reflect.ClassMatcher("gregtech.common.covers.CoverRoboticArm");
+    /** Item filter cover (plain or ore dictionary filter): CoverItemFilter and subclasses. */
+    private static final Reflect.ClassMatcher ITEM_FILTER_COVER = new Reflect.ClassMatcher("gregtech.common.covers.CoverItemFilter");
     private static final String GT_TRANSFER_UTILS = "gregtech.api.util.GTTransferUtils";
     private static final String GT_TILE_CAPABILITIES = "gregtech.api.capability.GregtechTileCapabilities";
 
@@ -87,10 +89,17 @@ final class GtRouteTable {
          * {@link Fingerprints#UNKNOWN} when there is no such cover or it could not be read.
          */
         final long gateState;
+        /**
+         * For an item filter cover on the destination block (e.g. an ore dictionary filter on a
+         * machine's input bus): hash of its saved state (mode, blacklist, filter contents or
+         * expression), read at table build. UNKNOWN when there is none or it could not be read.
+         */
+        final long tileFilterState;
 
         RouteEntry(Object route, int maxPerSecond, Object pipeCover, Object tileCover,
                    TileEntity destTe, IItemHandler dest, InventoryHandler inventory) {
             this.gateState = gateState(pipeCover);
+            this.tileFilterState = ITEM_FILTER_COVER.matches(tileCover) ? gateState(tileCover) : Fingerprints.UNKNOWN;
             this.route = route;
             this.maxPerSecond = maxPerSecond;
             this.pipeCover = pipeCover;
@@ -407,7 +416,14 @@ final class GtRouteTable {
                 }
             }
             if (e.tileCover != null) {
-                sig = Fingerprints.combine(sig, e.tileCover.getClass().getName().hashCode());
+                if (ITEM_FILTER_COVER.matches(e.tileCover)) {
+                    if (e.tileFilterState == Fingerprints.UNKNOWN) {
+                        return Fingerprints.UNKNOWN;
+                    }
+                    sig = Fingerprints.combine(sig, e.tileFilterState);
+                } else {
+                    sig = Fingerprints.combine(sig, e.tileCover.getClass().getName().hashCode());
+                }
             }
             InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
             if (inv instanceof GtItemPipeHandler) {
@@ -456,7 +472,21 @@ final class GtRouteTable {
                 }
             }
             if (e.tileCover != null) {
-                return true;
+                if (!ITEM_FILTER_COVER.matches(e.tileCover)) {
+                    return true; // conveyor, robot arm, ...: they do not filter by type
+                }
+                // GT inserts through the handler this cover wraps (ItemHandlerFiltered): it
+                // refuses everything in FILTER_EXTRACT mode, and otherwise whatever the filter
+                // (item list or ore dictionary expression, black/whitelist) does not match.
+                // Read directly instead of through getCapability, which would replace the
+                // cover's cached wrapper.
+                if ("FILTER_EXTRACT".equals(String.valueOf(Reflect.invoke(e.tileCover, "getFilterMode")))) {
+                    continue;
+                }
+                Object match = Reflect.invoke(e.tileCover, "testItemStack", stack);
+                if (!(match instanceof Boolean) || !(Boolean) match) {
+                    continue;
+                }
             }
             InventoryHandler inv = e.inventory;
             if (inv == null || inv instanceof GtItemPipeHandler || inv.mayAcceptType(e.dest, stack)) {
