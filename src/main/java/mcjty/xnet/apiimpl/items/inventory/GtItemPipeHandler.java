@@ -94,6 +94,24 @@ public final class GtItemPipeHandler implements InventoryHandler {
         }
     }
 
+    /** The pipe's precomputed type filter (see {@link GtTypeFilter}); true when unsure. */
+    @Override
+    public boolean mayAcceptType(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        if (!routeTable || !GtTypeFilter.ENABLED || stack.isEmpty()) {
+            return true;
+        }
+        GtRouteTable table = GtRouteTable.get(handler);
+        if (table == null) {
+            return true;
+        }
+        try {
+            return GtTypeFilter.mayAccept(handler, table, stack);
+        } catch (Throwable t) {
+            onError(t);
+            return true;
+        }
+    }
+
     @Override
     public long freeSpaceFor(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
         return -1;
@@ -157,6 +175,7 @@ public final class GtItemPipeHandler implements InventoryHandler {
     private static void onError(Throwable t) {
         long n = ERRORS.incrementAndGet();
         GtRouteTable.clearCache();
+        GtTypeFilter.clearCache();
         if (n == 1 || n == MAX_ERRORS) {
             org.apache.logging.log4j.LogManager.getLogger("xnet").warn(
                     "XNet GT route table error #" + n + (n >= MAX_ERRORS ? ", falling back to GT for the rest of the session" : ""), t);
@@ -169,6 +188,7 @@ public final class GtItemPipeHandler implements InventoryHandler {
     @Override
     public void clearCache() {
         GtRouteTable.clearCache();
+        GtTypeFilter.clearCache();
     }
 
     @Nonnull
@@ -176,6 +196,7 @@ public final class GtItemPipeHandler implements InventoryHandler {
     public String stats() {
         return "routeTable=" + routeTable + " fast=" + FAST_CALLS.get() + " gt=" + GT_CALLS.get()
                 + " precheckRejects=" + REJECTED_BY_PRECHECK.get() + " errors=" + ERRORS.get()
-                + " " + GtRouteTable.fpReasonStats() + " fpThroughput=" + FP_THROUGHPUT.get();
+                + " " + GtRouteTable.fpReasonStats() + " fpThroughput=" + FP_THROUGHPUT.get()
+                + " " + GtTypeFilter.stats();
     }
 }

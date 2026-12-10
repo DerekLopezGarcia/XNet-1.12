@@ -178,6 +178,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     public static final AtomicLong GT_PIPE_SIMULATES = new AtomicLong();
     public static final AtomicLong NORMAL_SIMULATES = new AtomicLong();
     public static final AtomicLong DRAWER_SKIP_HITS = new AtomicLong();
+    /** Destinations skipped by InventoryHandler.mayAcceptType (type-level "hard filter"). */
+    public static final AtomicLong TYPE_FILTER_SKIPS = new AtomicLong();
     // Per-destination / per-item diagnostics live in InsertDebugStats (off by default,
     // -Dxnet.cacheDebug=true or /xnetpipestats start). They replace the old String-keyed
     // DRAWER_TARGET_COUNTS / GT_PIPE_TARGET_COUNTS / GT_PIPE_ITEM_COUNTS maps.
@@ -534,6 +536,21 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                                 }
                             }
                             InventoryHandler inventory = resolved.inventory;
+                            if (!inventory.mayAcceptType(handler, stack)) {
+                                // Type filter: this destination can never take the item while
+                                // what it accepts is unchanged. The filter is its own cache, so
+                                // the negative entry gets the plain TTL and no fingerprint
+                                // (hashing every drawer's contents is what this avoids).
+                                TYPE_FILTER_SKIPS.incrementAndGet();
+                                if (InsertDebugStats.enabled) {
+                                    InsertDebugStats.record(world.provider.getDimension(), pos, inventory.getId(), stack,
+                                            InsertDebugStats.Kind.SKIP_PRECHECK);
+                                }
+                                if (NEGATIVE_CACHE) {
+                                    row = putNegative(row, i, key, now, resolved, true);
+                                }
+                                continue;
+                            }
                             if (!inventory.canAccept(handler, stack)) {
                                 DRAWER_SKIP_HITS.incrementAndGet();
                                 if (InsertDebugStats.enabled) {

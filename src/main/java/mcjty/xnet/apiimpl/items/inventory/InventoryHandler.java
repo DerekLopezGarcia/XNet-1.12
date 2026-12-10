@@ -63,6 +63,26 @@ public interface InventoryHandler {
     boolean canAccept(@Nonnull IItemHandler handler, @Nonnull ItemStack stack);
 
     /**
+     * Type-level pre-check, independent of amounts: false only when the inventory cannot take
+     * this item (item + meta + NBT) at all, full or not, for as long as
+     * {@link #typeSignature} is unchanged (a drawer locked or holding other items, a pipe
+     * whose routes all end in such inventories or filter it out). When unsure, return true.
+     */
+    default boolean mayAcceptType(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        return true;
+    }
+
+    /**
+     * Changes whenever the answer of {@link #mayAcceptType} can change for some item (lock or
+     * item assignment, a drawer that empties or takes a new item, a filter), but not when only
+     * amounts change. A constant for inventories whose answer never changes (always true).
+     * {@link Fingerprints#UNKNOWN} when it cannot be tracked.
+     */
+    default long typeSignature(@Nonnull IItemHandler handler) {
+        return 0;
+    }
+
+    /**
      * How many more of {@code stack} the inventory could take right now, or -1 if unknown.
      */
     long freeSpaceFor(@Nonnull IItemHandler handler, @Nonnull ItemStack stack);

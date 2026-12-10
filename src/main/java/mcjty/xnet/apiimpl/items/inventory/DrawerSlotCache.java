@@ -101,13 +101,35 @@ public final class DrawerSlotCache {
         final int slots;
         final long expires;
         boolean dirty;
+        /**
+         * Every item a drawer holds or is locked to, full or not. With no unlocked empty
+         * drawer, nothing outside this set can ever go in until the set itself changes.
+         */
+        final java.util.Set<ItemKey> types;
+        /** Order-independent hash of {@link #types} and the flags; amounts are not part of it. */
+        final long typeHash;
 
-        Summary(Map<ItemKey, SlotInfo> roomy, boolean anyUnlockedEmpty, boolean readable, int slots, long expires) {
+        Summary(Map<ItemKey, SlotInfo> roomy, java.util.Set<ItemKey> types, boolean anyUnlockedEmpty,
+                boolean readable, int slots, long expires) {
             this.roomy = roomy;
+            this.types = types;
             this.anyUnlockedEmpty = anyUnlockedEmpty;
             this.readable = readable;
             this.slots = slots;
             this.expires = expires;
+            long h = 0;
+            for (ItemKey k : types) {
+                long x = k.hashCode() * 0x9E3779B97F4A7C15L;
+                h += x ^ (x >>> 29);
+            }
+            h = h * 31 + (anyUnlockedEmpty ? 1 : 0);
+            h = h * 31 + (readable ? 1 : 0);
+            this.typeHash = h == Fingerprints.UNKNOWN ? h + 1 : h;
+        }
+
+        /** Type-level answer: false only if no drawer could ever take this item. */
+        boolean mayAcceptType(ItemStack stack) {
+            return !readable || anyUnlockedEmpty || types.contains(ItemKey.lookup(stack));
         }
 
         /** Can this drawer take an item that has no roomy slot? (new drawer via slot 0) */
@@ -145,20 +167,21 @@ public final class DrawerSlotCache {
 
     private static Summary build(IItemHandler handler, int slots, long expires) {
         Map<ItemKey, SlotInfo> roomy = new java.util.HashMap<>();
+        java.util.Set<ItemKey> types = new java.util.HashSet<>();
         if (slots <= 1) {
-            return new Summary(roomy, false, true, slots, expires);
+            return new Summary(roomy, types, false, true, slots, expires);
         }
         Object handlerGroup = getHandlerGroup(handler);
         if (handlerGroup == null) {
             // Cannot read the drawer model: do not claim it rejects anything.
-            return new Summary(roomy, true, false, slots, expires);
+            return new Summary(roomy, types, true, false, slots, expires);
         }
         boolean controllerGroup = isClass(handlerGroup.getClass(), DRAWER_CONTROLLER);
         Object singleDrawerGroup = (!controllerGroup && isClass(handlerGroup.getClass(), DRAWER_TE))
                 ? handlerGroup : null;
         if (singleDrawerGroup != null && isLocked(singleDrawerGroup, "LOCK_EMPTY")) {
             LOCK_SKIPS.incrementAndGet();
-            return new Summary(roomy, false, true, slots, expires);
+            return new Summary(roomy, types, false, true, slots, expires);
         }
         boolean anyUnlockedEmpty = false;
         for (int slot = 1; slot < slots; slot++) {
@@ -169,6 +192,8 @@ public final class DrawerSlotCache {
             }
             ItemStack inSlot = handler.getStackInSlot(slot);
             if (!inSlot.isEmpty()) {
+                ItemKey key = new ItemKey(inSlot);
+                types.add(key);
                 // Real capacity (getAcceptingMaxCapacity), never handler.getSlotLimit().
                 // Unreadable capacity: treat the slot as full, as before.
                 int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, inSlot);
@@ -179,7 +204,6 @@ public final class DrawerSlotCache {
                     FULL_SKIPS.incrementAndGet();
                     continue;
                 }
-                ItemKey key = new ItemKey(inSlot);
                 if (!roomy.containsKey(key)) {
                     roomy.put(key, new SlotInfo(slot, inSlot.copy(), false, capacity, inSlot.getCount(), expires));
                 }
@@ -196,6 +220,7 @@ public final class DrawerSlotCache {
             }
             // Empty drawer locked to proto: only proto, up to its capacity.
             ItemKey key = new ItemKey(proto);
+            types.add(key);
             if (!roomy.containsKey(key)) {
                 int capacity = getRealDrawerCapacity(handlerGroup, controllerGroup, singleDrawerGroup, slot, proto);
                 if (capacity <= 0) {
@@ -207,7 +232,7 @@ public final class DrawerSlotCache {
                 roomy.put(key, new SlotInfo(slot, proto.copy(), false, capacity, 0, expires));
             }
         }
-        return new Summary(roomy, anyUnlockedEmpty, true, slots, expires);
+        return new Summary(roomy, types, anyUnlockedEmpty, true, slots, expires);
     }
 
     /**

@@ -77,6 +77,22 @@ public final class StorageDrawersHandler extends GenericItemHandler {
         return info.count < info.capacity;
     }
 
+    @Override
+    public boolean mayAcceptType(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        if (stack.isEmpty()) {
+            return true;
+        }
+        DrawerSlotCache.Summary summary = DrawerSlotCache.summary(handler);
+        return summary == null || summary.mayAcceptType(stack);
+    }
+
+    /** Hash of the item types held or locked to (see Summary#typeHash), refreshed once per second. */
+    @Override
+    public long typeSignature(@Nonnull IItemHandler handler) {
+        DrawerSlotCache.Summary summary = DrawerSlotCache.summary(handler);
+        return summary == null ? Fingerprints.UNKNOWN : summary.typeHash;
+    }
+
     /**
      * Real drawer slots 1..N (slot 0 is virtual). Lets a GT pipe whose routes end in drawers
      * keep its rejections while no drawer changes.

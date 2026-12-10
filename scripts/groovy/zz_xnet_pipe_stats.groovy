@@ -42,6 +42,7 @@ VanillaModule.INSTANCE.command.registerCommand('xnetpipestats', '/xnetpipestats 
             sender.sendMessage('XNet items sim=' + ItemChannelSettings.SIMULATE_CALLS.get() +
                     ' checks=' + ItemChannelSettings.CONSUMER_CHECKS.get() +
                     ' negSkips=' + ItemChannelSettings.CACHE_SKIPS.get() +
+                    ' typeFilterSkips=' + ItemChannelSettings.TYPE_FILTER_SKIPS.get() +
                     ' precheckSkips=' + ItemChannelSettings.DRAWER_SKIP_HITS.get() +
                     ' gtPipeSim=' + ItemChannelSettings.GT_PIPE_SIMULATES.get() +
                     ' drawerSim=' + ItemChannelSettings.DRAWER_SIMULATES.get() +

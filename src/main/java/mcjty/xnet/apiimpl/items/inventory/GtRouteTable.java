@@ -286,12 +286,14 @@ final class GtRouteTable {
             return null;
         }
         // Source side, as in ItemNetHandler.insertItem: any cover on the pipe face or on the
-        // block it faces (conveyor round robin, import filter) -> leave the call to GT.
+        // block it faces (conveyor round robin, import filter) -> leave inserts to GT. The
+        // routes are still resolved: a source cover can only narrow what gets through, so the
+        // type filter (mayAcceptType) stays a safe superset.
         Object sourcePipeCover = coverOnPipe(pipe, facing);
         Object sourceTileCover = coverOnNeighbour(pipe, facing);
         boolean simpleSource = sourcePipeCover == null && sourceTileCover == null;
-        if (!simpleSource || routeList == null) {
-            return new GtRouteTable(net, pipe, facing, routeList, expires, false, new RouteEntry[0]);
+        if (routeList == null) {
+            return new GtRouteTable(net, pipe, facing, null, expires, false, new RouteEntry[0]);
         }
         RouteEntry[] entries = new RouteEntry[routeList.size()];
         for (int i = 0; i < entries.length; i++) {
@@ -308,7 +310,7 @@ final class GtRouteTable {
             InventoryHandler inventory = dest == null ? null : InventoryHandlerRegistry.get(destTe, dest);
             entries[i] = new RouteEntry(route, maxPerSecond, pipeCover, tileCover, destTe, dest, inventory);
         }
-        return new GtRouteTable(net, pipe, facing, routeList, expires, true, entries);
+        return new GtRouteTable(net, pipe, facing, routeList, expires, simpleSource, entries);
     }
 
     private static synchronized boolean gtLookups() {
@@ -366,6 +368,98 @@ final class GtRouteTable {
                 return true;
             }
             if (e.inventory == null || e.inventory.canAccept(e.dest, stack)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------ type filter
+
+    /**
+     * Changes whenever {@link #mayAcceptType} can answer differently for some item: the route
+     * list, each destination block, the covers on the target pipes (a filter or shutter by its
+     * saved state, any other cover by its class), the destination block's cover and each
+     * destination's {@link InventoryHandler#typeSignature}. Amounts are not part of it, so a
+     * drawer that only fills or drains leaves it unchanged. UNKNOWN when it cannot be tracked.
+     *
+     * Not covered: route filters on intermediate pipes (GT evaluates them live and keeps no
+     * state we can hash cheaply); the caller bounds those with a maximum age.
+     */
+    long typeSignature() {
+        if (routeList == null) {
+            return Fingerprints.UNKNOWN;
+        }
+        long sig = System.identityHashCode(routeList);
+        for (RouteEntry e : routes) {
+            if (e.dest == null) {
+                continue;
+            }
+            sig = Fingerprints.combine(sig, System.identityHashCode(e.destTe));
+            if (e.pipeCover != null) {
+                if (PIPE_GATE_COVER.matches(e.pipeCover)) {
+                    if (e.gateState == Fingerprints.UNKNOWN) {
+                        return Fingerprints.UNKNOWN;
+                    }
+                    sig = Fingerprints.combine(sig, e.gateState);
+                } else {
+                    sig = Fingerprints.combine(sig, e.pipeCover.getClass().getName().hashCode());
+                }
+            }
+            if (e.tileCover != null) {
+                sig = Fingerprints.combine(sig, e.tileCover.getClass().getName().hashCode());
+            }
+            InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
+            if (inv instanceof GtItemPipeHandler) {
+                continue; // nested pipe: always "may accept", nothing to track
+            }
+            sig = Fingerprints.combine(sig, inv.typeSignature(e.dest));
+            if (sig == Fingerprints.UNKNOWN) {
+                return sig;
+            }
+        }
+        return sig;
+    }
+
+    /**
+     * Type-level answer for the whole pipe: false only if no route could ever deliver this
+     * item, whatever the amounts: every route is filtered out (route filters, filter or
+     * shutter cover on the target pipe) or ends in an inventory whose
+     * {@link InventoryHandler#mayAcceptType} is false. Routes with any other cover (conveyor,
+     * robot arm, a cover on the destination block) and nested pipes count as "may accept".
+     * Throughput, blocked faces and source covers are ignored: they only narrow what passes.
+     */
+    boolean mayAcceptType(ItemStack stack) throws Exception {
+        for (RouteEntry e : routes) {
+            if (e.dest == null) {
+                continue;
+            }
+            if (!matches(e, stack)) {
+                continue;
+            }
+            if (e.pipeCover != null) {
+                if (!PIPE_GATE_COVER.matches(e.pipeCover)) {
+                    return true;
+                }
+                // Same test as insert(): the filter/shutter cover decides from its own state.
+                testHandler.setStackInSlot(0, stack.copy());
+                try {
+                    Object cap = Reflect.invoke(e.pipeCover, "getCapability",
+                            CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, testHandler);
+                    boolean blocked = cap == null || (cap != testHandler
+                            && ((IItemHandler) cap).extractItem(0, stack.getCount(), true).isEmpty());
+                    if (blocked) {
+                        continue;
+                    }
+                } finally {
+                    testHandler.setStackInSlot(0, ItemStack.EMPTY);
+                }
+            }
+            if (e.tileCover != null) {
+                return true;
+            }
+            InventoryHandler inv = e.inventory;
+            if (inv == null || inv instanceof GtItemPipeHandler || inv.mayAcceptType(e.dest, stack)) {
                 return true;
             }
         }
