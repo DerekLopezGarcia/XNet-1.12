@@ -39,6 +39,80 @@ public class GenericItemHandler implements InventoryHandler {
      * side has no slots (output buses and hatches, export-only machines). GT routes still list
      * them, so without this one output bus made a whole pipe "accepts anything".
      */
+    /** -Dxnet.fullInventoryFilter=false turns the "no empty slot" rule off. */
+    static final boolean FULL_INVENTORY_FILTER =
+            !"false".equalsIgnoreCase(System.getProperty("xnet.fullInventoryFilter"));
+    /** Larger inventories are not scanned (cost); they keep "may accept". */
+    private static final int MAX_SCAN_SLOTS = 256;
+
+    /**
+     * The slots inserts can reach: for a GregTech ItemHandlerProxy only its import side
+     * (export slots hold outputs, which say nothing about what goes in).
+     */
+    @Nonnull
+    private static IItemHandler insertSide(@Nonnull IItemHandler handler) {
+        if (GT_PROXY.matches(handler)) {
+            try {
+                Object insert = Reflect.field(handler, "insertHandler");
+                if (insert instanceof IItemHandler) {
+                    return (IItemHandler) insert;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return handler;
+    }
+
+    /**
+     * Forge semantics: with no empty slot, an inventory can only take an item into a slot
+     * that already holds the same item (item, meta, NBT). True when every insertable slot
+     * is occupied and none holds this item, i.e. the item is refused whatever the amounts.
+     * Unknown sizes (no slots, more than MAX_SCAN_SLOTS) never refuse.
+     */
+    static boolean fullOfOtherTypes(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        if (!FULL_INVENTORY_FILTER) {
+            return false;
+        }
+        IItemHandler scan = insertSide(handler);
+        int n = scan.getSlots();
+        if (n <= 0 || n > MAX_SCAN_SLOTS) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            ItemStack s = scan.getStackInSlot(i);
+            if (s.isEmpty() || ItemHandlerHelper.canItemStacksStack(s, stack)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Changes when fullOfOtherTypes can answer differently: a slot empties or fills, or holds
+     * another item. Amounts are not part of it.
+     */
+    static long contentTypes(@Nonnull IItemHandler handler) {
+        if (!FULL_INVENTORY_FILTER) {
+            return 0;
+        }
+        IItemHandler scan = insertSide(handler);
+        int n = scan.getSlots();
+        if (n <= 0 || n > MAX_SCAN_SLOTS) {
+            return 0;
+        }
+        long h = n;
+        for (int i = 0; i < n; i++) {
+            ItemStack s = scan.getStackInSlot(i);
+            if (s.isEmpty()) {
+                return 1; // an empty slot: anything may go in
+            }
+            h = h * 31 + System.identityHashCode(s.getItem());
+            h = h * 31 + s.getMetadata();
+            h = h * 31 + (s.getTagCompound() == null ? 0 : s.getTagCompound().hashCode());
+        }
+        return h == Fingerprints.UNKNOWN ? h + 1 : h;
+    }
+
     static boolean insertsNothing(@Nonnull IItemHandler handler) {
         if (!GT_PROXY.matches(handler)) {
             return false;
@@ -103,6 +177,7 @@ public class GenericItemHandler implements InventoryHandler {
      *   FILTER_EXTRACT mode and whatever the filter (item list or ore dictionary expression,
      *   black/whitelist) does not match;
      * - a GT inventory with no insert slots (output bus): refuses everything;
+     * - no empty insertable slot: only the items already in it (fullOfOtherTypes);
      * - behind a filter cover on a GT pipe face: the pipe's own type filter (its routes).
      * Anything else may accept.
      */
@@ -152,7 +227,7 @@ public class GenericItemHandler implements InventoryHandler {
                 return GtItemPipeHandler.INSTANCE.mayAcceptType(handler, stack);
             }
         }
-        return !insertsNothing(handler);
+        return !insertsNothing(handler) && !fullOfOtherTypes(handler, stack);
     }
 
     /** The filter cover's saved state (mode, list or expression) and the no-insert flag. */
@@ -178,7 +253,8 @@ public class GenericItemHandler implements InventoryHandler {
                 return sig; // the pipe's routes are tracked by its own GtTypeFilter
             }
         }
-        return Fingerprints.combine(sig, insertsNothing(handler) ? 1 : 0);
+        sig = Fingerprints.combine(sig, insertsNothing(handler) ? 1 : 0);
+        return Fingerprints.combine(sig, contentTypes(handler));
     }
 
     @Override
