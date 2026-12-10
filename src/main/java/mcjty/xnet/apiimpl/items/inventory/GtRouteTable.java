@@ -387,7 +387,7 @@ final class GtRouteTable {
             if (e.dest == null) {
                 continue;
             }
-            if (!matches(e, stack) || !coversPass(e, stack)) {
+            if (!matches(e, stack) || !coversPass(e, stack) || keepExactSatisfied(e, stack)) {
                 continue;
             }
             if (e.inventory == null || e.inventory.canAccept(e.dest, stack)) {
@@ -511,6 +511,58 @@ final class GtRouteTable {
             }
         }
         return true;
+    }
+
+    private static Method gtCountStack;
+    private static boolean gtCountStackFailed;
+
+    /** ItemNetHandler.countStack(IItemHandler, ItemStack, CoverRoboticArm, boolean), or null. */
+    @Nullable
+    private static synchronized Method countStackMethod() {
+        if (gtCountStack == null && !gtCountStackFailed) {
+            try {
+                for (Method m : Class.forName("gregtech.common.pipelike.itempipe.net.ItemNetHandler").getMethods()) {
+                    if (m.getName().equals("countStack") && m.getParameterCount() == 4
+                            && java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                        gtCountStack = m;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            gtCountStackFailed = gtCountStack == null;
+        }
+        return gtCountStack;
+    }
+
+    /**
+     * True when a robot arm in KEEP_EXACT mode on this route would insert nothing because the
+     * destination already holds its amount: the same computation as
+     * ItemNetHandler.insertOverRobotArm (rate from the arm's filter slot or its global stack
+     * size, minus countStack). Amount based, so only used by the room pre-check, never by the
+     * type filter. False when unsure.
+     */
+    private static boolean keepExactSatisfied(RouteEntry e, ItemStack stack) {
+        try {
+            Object arm = robotArm(e);
+            if (arm == null || !"KEEP_EXACT".equals(String.valueOf(Reflect.invoke(arm, "getTransferMode")))) {
+                return false;
+            }
+            Method count = countStackMethod();
+            if (count == null) {
+                return false;
+            }
+            Object filters = Reflect.invoke(arm, "getItemFilterContainer");
+            Object index = Reflect.invoke(filters, "matchItemStack", stack);
+            boolean specific = index instanceof Integer;
+            int rate = ((Number) (specific
+                    ? Reflect.invoke(filters, "getSlotTransferLimit", index)
+                    : Reflect.invoke(filters, "getTransferStackSize"))).intValue();
+            int held = ((Number) count.invoke(null, e.dest, stack, arm, specific)).intValue();
+            return rate - held <= 0;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private static boolean matches(RouteEntry e, ItemStack stack) throws Exception {
