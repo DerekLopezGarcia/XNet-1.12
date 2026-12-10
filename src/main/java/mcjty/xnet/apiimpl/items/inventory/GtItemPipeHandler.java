@@ -79,7 +79,9 @@ public final class GtItemPipeHandler implements InventoryHandler {
             return true;
         }
         GtRouteTable table = GtRouteTable.get(handler);
-        if (table == null || !table.isFastPathUsable()) {
+        // A cover on the source side only narrows what gets through (inserts then go to GT),
+        // so "no route can take it" stays a safe answer for those pipes too.
+        if (table == null) {
             return true;
         }
         try {

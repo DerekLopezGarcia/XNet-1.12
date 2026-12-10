@@ -129,6 +129,9 @@ public class GenericItemHandler implements InventoryHandler {
                 return true;
             }
             handler = unwrap(handler);
+            if (GtItemPipeHandler.isGtPipeHandler(handler)) {
+                return GtItemPipeHandler.INSTANCE.mayAcceptType(handler, stack);
+            }
         }
         Object cover = filterCover(handler);
         if (cover != null) {
@@ -231,6 +234,17 @@ public class GenericItemHandler implements InventoryHandler {
 
     @Override
     public boolean canAccept(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        // A GT pipe face behind a filter cover, conveyor or robot arm: the cover itself was
+        // checked by mayAcceptType; whether a route has room is the pipe's own pre-check.
+        if (conveyorCover(handler) != null || filterCover(handler) != null) {
+            IItemHandler inner = handler;
+            for (int depth = 0; depth < 2 && (conveyorCover(inner) != null || filterCover(inner) != null); depth++) {
+                inner = unwrap(inner);
+            }
+            if (GtItemPipeHandler.isGtPipeHandler(inner)) {
+                return GtItemPipeHandler.INSTANCE.canAccept(inner, stack);
+            }
+        }
         // Unknown inventory: never skip on a guess, the simulated insert decides.
         return true;
     }
