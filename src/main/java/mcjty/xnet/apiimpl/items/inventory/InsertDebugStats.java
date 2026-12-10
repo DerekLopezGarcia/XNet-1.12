@@ -45,7 +45,14 @@ public final class InsertDebugStats {
 
     private static final int KINDS = Kind.values().length;
     private static final int MAX_DESTINATIONS = 4096;
-    private static final int MAX_ITEMS_PER_DESTINATION = 256;
+    /** Items tracked per destination from skip events alone (-Dxnet.statsItemsPerDest). */
+    private static final int MAX_ITEMS_PER_DESTINATION = Integer.getInteger("xnet.statsItemsPerDest", 256);
+    /**
+     * Items whose first event is a simulation are tracked up to this larger cap, so the items
+     * that actually cost a simulation are never hidden behind hundreds of skipped ones.
+     */
+    private static final int MAX_SIM_ITEMS_PER_DESTINATION =
+            Math.max(MAX_ITEMS_PER_DESTINATION, Integer.getInteger("xnet.statsSimItemsPerDest", 4096));
 
     private static final Int2ObjectOpenHashMap<Long2ObjectOpenHashMap<Dest>> BY_DIM = new Int2ObjectOpenHashMap<>();
     private static int destinations = 0;
@@ -61,6 +68,8 @@ public final class InsertDebugStats {
         String handlerId;
         final long[] counts = new long[KINDS];
         final Map<ItemKey, long[]> items = new HashMap<>();
+        /** Simulations of items that hit the per-destination cap and are not listed. */
+        long untrackedSims;
 
         Dest(int dim, long pos) {
             this.dim = dim;
@@ -137,8 +146,12 @@ public final class InsertDebugStats {
         ItemKey itemKey = new ItemKey(stack);
         long[] perItem = dest.items.get(itemKey);
         if (perItem == null) {
-            if (dest.items.size() >= MAX_ITEMS_PER_DESTINATION) {
+            boolean sim = kind == Kind.SIM_GT_NATIVE || kind == Kind.SIM_ROUTE_TABLE || kind == Kind.SIM_OTHER;
+            if (dest.items.size() >= (sim ? MAX_SIM_ITEMS_PER_DESTINATION : MAX_ITEMS_PER_DESTINATION)) {
                 dropped++;
+                if (sim) {
+                    dest.untrackedSims++;
+                }
                 return;
             }
             perItem = new long[KINDS];
@@ -200,7 +213,8 @@ public final class InsertDebugStats {
             }
             BlockPos p = BlockPos.fromLong(d.pos);
             out.add("#" + n + " dim " + d.dim + " (" + p.getX() + "," + p.getY() + "," + p.getZ() + ") "
-                    + d.handlerId + ": " + format(d.counts));
+                    + d.handlerId + ": " + format(d.counts)
+                    + (d.untrackedSims > 0 ? " untrackedSims=" + d.untrackedSims : ""));
             List<Map.Entry<ItemKey, long[]>> items = new ArrayList<>(d.items.entrySet());
             items.sort((a, b) -> Long.compare(noSkip(b.getValue()), noSkip(a.getValue())));
             int m = 0;
