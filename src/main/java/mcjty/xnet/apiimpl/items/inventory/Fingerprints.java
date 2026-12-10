@@ -50,6 +50,36 @@ public final class Fingerprints {
         return fp;
     }
 
+    private static final Map<IItemHandler, Long> TYPE_MEMO = new IdentityHashMap<>();
+    private static long typeMemoTick = Long.MIN_VALUE;
+
+    /**
+     * {@code inventory.typeSignature(handler)}, memoised for this tick: many items and
+     * consumers re-check type rejections against the same destination in one tick.
+     */
+    public static long ofType(InventoryHandler inventory, IItemHandler handler) {
+        if (inventory == null || handler == null) {
+            return UNKNOWN;
+        }
+        long now = TickClock.now();
+        if (now != typeMemoTick) {
+            TYPE_MEMO.clear();
+            typeMemoTick = now;
+        }
+        Long cached = TYPE_MEMO.get(handler);
+        if (cached != null) {
+            return cached;
+        }
+        long sig;
+        try {
+            sig = inventory.typeSignature(handler);
+        } catch (Throwable t) {
+            sig = UNKNOWN;
+        }
+        TYPE_MEMO.put(handler, sig);
+        return sig;
+    }
+
     /** Slot-by-slot hash: item identity, meta and count. */
     static long slots(IItemHandler handler) {
         int n = handler.getSlots();

@@ -305,6 +305,15 @@ public class GenericItemHandler implements InventoryHandler {
      */
     @Override
     public boolean mayAcceptType(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        return coverRulesPass(handler, stack) && contentsMayAccept(handler, stack);
+    }
+
+    /**
+     * Static half of {@link #mayAcceptType}: what the cover wrappers on this side let through,
+     * from the covers' own settings only (a conveyor/robot arm's manual I/O mode and filter,
+     * an item filter cover's mode and filter). Changes only when those settings change.
+     */
+    static boolean coverRulesPass(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
         Object conveyor = conveyorCover(handler);
         if (conveyor != null) {
             // CoverableItemHandlerWrapper.insertItem: EXPORT with manual I/O disabled refuses
@@ -326,9 +335,6 @@ public class GenericItemHandler implements InventoryHandler {
                 return true;
             }
             handler = unwrap(handler);
-            if (GtItemPipeHandler.isGtPipeHandler(handler)) {
-                return GtItemPipeHandler.INSTANCE.mayAcceptType(handler, stack);
-            }
         }
         Object cover = filterCover(handler);
         if (cover != null) {
@@ -343,19 +349,53 @@ public class GenericItemHandler implements InventoryHandler {
             } catch (Throwable t) {
                 return true;
             }
-            handler = unwrap(handler);
-            if (GtItemPipeHandler.isGtPipeHandler(handler)) {
-                // Filter cover on a GT pipe face: the pipe's own type filter (its routes) next.
-                return GtItemPipeHandler.INSTANCE.mayAcceptType(handler, stack);
-            }
         }
-        if (SUSY_RESTRICTIVE.matches(handler)) {
-            handler = unwrap(handler); // only narrows: the inventory's own rules apply
-        }
-        return !insertsNothing(handler) && !fullOfOtherTypes(handler, stack);
+        return true;
     }
 
-    /** The filter cover's saved state (mode, list or expression) and the no-insert flag. */
+    /** The inventory behind the GT/SuSy cover wrappers on this side (filter, conveyor, restrictive). */
+    @Nonnull
+    private static IItemHandler peel(@Nonnull IItemHandler handler) {
+        IItemHandler inner = handler;
+        for (int depth = 0; depth < 3; depth++) {
+            if (conveyorCover(inner) != null || filterCover(inner) != null || SUSY_RESTRICTIVE.matches(inner)) {
+                inner = unwrap(inner);
+            } else {
+                break;
+            }
+        }
+        return inner;
+    }
+
+    /**
+     * Dynamic half of {@link #mayAcceptType}: can the inventory behind the wrappers take this
+     * item type at all right now (an output bus never; a full inventory only what it holds)?
+     * A GT pipe face behind a cover answers with the pipe's own type filter. No filter is
+     * evaluated here.
+     */
+    static boolean contentsMayAccept(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        IItemHandler inner = peel(handler);
+        if (inner != handler && GtItemPipeHandler.isGtPipeHandler(inner)) {
+            return GtItemPipeHandler.INSTANCE.mayAcceptType(inner, stack);
+        }
+        return !insertsNothing(inner) && !fullOfOtherTypes(inner, stack);
+    }
+
+    /**
+     * Changes when {@link #contentsMayAccept} can answer differently: the no-insert flag and
+     * which item types fill the slots. UNKNOWN for a GT pipe face behind a cover (its routes
+     * are not tracked from here).
+     */
+    static long contentSignature(@Nonnull IItemHandler handler) {
+        IItemHandler inner = peel(handler);
+        if (inner != handler && GtItemPipeHandler.isGtPipeHandler(inner)) {
+            return Fingerprints.UNKNOWN;
+        }
+        long sig = insertsNothing(inner) ? 1 : 0;
+        return Fingerprints.combine(sig, contentTypes(inner));
+    }
+
+    /** The covers' saved state (conveyor/arm, filter) plus {@link #contentSignature}. */
     @Override
     public long typeSignature(@Nonnull IItemHandler handler) {
         long sig = 0;
@@ -365,24 +405,15 @@ public class GenericItemHandler implements InventoryHandler {
             if (sig == Fingerprints.UNKNOWN) {
                 return sig;
             }
-            handler = unwrap(handler);
         }
-        Object cover = filterCover(handler);
+        Object cover = filterCover(conveyor != null ? unwrap(handler) : handler);
         if (cover != null) {
             sig = Fingerprints.combine(sig, GtRouteTable.gateState(cover));
             if (sig == Fingerprints.UNKNOWN) {
                 return sig;
             }
-            handler = unwrap(handler);
-            if (GtItemPipeHandler.isGtPipeHandler(handler)) {
-                return sig; // the pipe's routes are tracked by its own GtTypeFilter
-            }
         }
-        if (SUSY_RESTRICTIVE.matches(handler)) {
-            handler = unwrap(handler);
-        }
-        sig = Fingerprints.combine(sig, insertsNothing(handler) ? 1 : 0);
-        return Fingerprints.combine(sig, contentTypes(handler));
+        return Fingerprints.combine(sig, contentSignature(handler));
     }
 
     @Override

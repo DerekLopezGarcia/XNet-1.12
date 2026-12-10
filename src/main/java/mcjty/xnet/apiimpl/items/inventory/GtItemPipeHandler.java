@@ -114,6 +114,28 @@ public final class GtItemPipeHandler implements InventoryHandler {
         }
     }
 
+    /**
+     * Changes whenever {@link #mayAcceptType} can answer differently: the table's static
+     * signature (routes, destinations, cover states) plus each destination's content types.
+     * Memoised per tick and pipe by the caller (see TypeSignatures). UNKNOWN when unsure.
+     */
+    @Override
+    public long typeSignature(@Nonnull IItemHandler handler) {
+        if (!routeTable || !GtTypeFilter.ENABLED) {
+            return Fingerprints.UNKNOWN;
+        }
+        GtRouteTable table = GtRouteTable.get(handler);
+        if (table == null) {
+            return Fingerprints.UNKNOWN;
+        }
+        try {
+            return table.typeSignature();
+        } catch (Throwable t) {
+            onError(t);
+            return Fingerprints.UNKNOWN;
+        }
+    }
+
     @Override
     public long freeSpaceFor(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
         return -1;

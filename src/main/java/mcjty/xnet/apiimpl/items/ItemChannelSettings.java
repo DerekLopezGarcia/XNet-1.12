@@ -91,13 +91,20 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         final int epoch;
         /** The destination as resolved when rejected: re-checked without a handlerCache lookup. */
         @Nullable final CachedHandler target;
+        /**
+         * Rejected by the type filter: {@code fingerprint} is the destination's typeSignature,
+         * not its contents, and real inserts of other items do not invalidate it.
+         */
+        final boolean typeReject;
 
-        NegEntry(long until, long born, long fingerprint, int epoch, @Nullable CachedHandler target) {
+        NegEntry(long until, long born, long fingerprint, int epoch, @Nullable CachedHandler target,
+                 boolean typeReject) {
             this.until = until;
             this.born = born;
             this.fingerprint = fingerprint;
             this.epoch = epoch;
             this.target = target;
+            this.typeReject = typeReject;
         }
     }
 
@@ -124,7 +131,21 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                 ? Fingerprints.UNKNOWN : Fingerprints.of(inventory, handler);
         row = rowFor(row, key);
         row.byConsumer[idx] = new NegEntry(now + NEGATIVE_CACHE_TTL, now, fp, consumerEpoch[idx],
-                fp == Fingerprints.UNKNOWN ? null : target);
+                fp == Fingerprints.UNKNOWN ? null : target, false);
+        return row;
+    }
+
+    /**
+     * Negative entry for a type-filter rejection: valid while the destination's typeSignature
+     * is unchanged (checked once per TTL, memoised per tick), for at most
+     * NEGATIVE_CACHE_MAX_AGE ticks. Without a signature it falls back to the plain TTL.
+     */
+    private NegRow putTypeNegative(@Nullable NegRow row, int idx, ItemKey key, long now, CachedHandler target) {
+        long sig = target.inventory == null || target.handler == null
+                ? Fingerprints.UNKNOWN : Fingerprints.ofType(target.inventory, target.handler);
+        row = rowFor(row, key);
+        row.byConsumer[idx] = new NegEntry(now + NEGATIVE_CACHE_TTL, now, sig, consumerEpoch[idx],
+                sig == Fingerprints.UNKNOWN ? null : target, true);
         return row;
     }
 
@@ -150,7 +171,9 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         if (ch == null || ch.handler == null || ch.inventory == null || ch.te == null || ch.te.isInvalid()) {
             return false;
         }
-        if (Fingerprints.of(ch.inventory, ch.handler) == ne.fingerprint) {
+        long current = ne.typeReject ? Fingerprints.ofType(ch.inventory, ch.handler)
+                : Fingerprints.of(ch.inventory, ch.handler);
+        if (current == ne.fingerprint) {
             FINGERPRINT_EXTENDS.incrementAndGet();
             return true;
         }
@@ -458,7 +481,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                 if (row != null) {
                     NegEntry ne = row.byConsumer[i];
                     if (ne != null) {
-                        if (ne.epoch != consumerEpoch[i]) {
+                        if (ne.epoch != consumerEpoch[i] && !ne.typeReject) {
                             row.byConsumer[i] = null;
                         } else {
                             boolean skip = now < ne.until;
@@ -538,16 +561,16 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                             InventoryHandler inventory = resolved.inventory;
                             if (!inventory.mayAcceptType(handler, stack)) {
                                 // Type filter: this destination can never take the item while
-                                // what it accepts is unchanged. The filter is its own cache, so
-                                // the negative entry gets the plain TTL and no fingerprint
-                                // (hashing every drawer's contents is what this avoids).
+                                // what it accepts is unchanged: the negative entry lives while
+                                // the destination's typeSignature stays the same (not its
+                                // amounts), up to the maximum age, and survives other inserts.
                                 TYPE_FILTER_SKIPS.incrementAndGet();
                                 if (InsertDebugStats.enabled) {
                                     InsertDebugStats.record(world.provider.getDimension(), pos, inventory.getId(), stack,
                                             InsertDebugStats.Kind.SKIP_PRECHECK);
                                 }
                                 if (NEGATIVE_CACHE) {
-                                    row = putNegative(row, i, key, now, resolved, true);
+                                    row = putTypeNegative(row, i, key, now, resolved);
                                 }
                                 continue;
                             }

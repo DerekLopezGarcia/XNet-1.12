@@ -73,6 +73,16 @@ final class GtRouteTable {
     private final boolean simpleSource;
     private final RouteEntry[] routes;
     private final ItemStackHandler testHandler = new ItemStackHandler(1);
+    /**
+     * Hash of everything the static part of the type filter depends on: the route list
+     * identity, each destination block and the saved state of every cover on a target pipe
+     * face or a destination face. Computed once when the table is built (at most every TTL
+     * ticks), so callers compare one number instead of walking the routes. UNKNOWN when a
+     * cover's state could not be read.
+     */
+    final long staticSignature;
+    /** Tick in which get() last validated this table (net, pipe, destinations). */
+    private long validatedTick = Long.MIN_VALUE;
 
     private static final class RouteEntry {
         final Object route;
@@ -100,12 +110,15 @@ final class GtRouteTable {
          * the live test in mayAcceptType depends only on it. UNKNOWN without a cover.
          */
         final long pipeCoverState;
+        /** Saved state of any cover on the destination block face; UNKNOWN without a cover. */
+        final long tileCoverState;
 
         RouteEntry(Object route, int maxPerSecond, Object pipeCover, Object tileCover,
                    TileEntity destTe, IItemHandler dest, InventoryHandler inventory) {
             this.gateState = gateState(pipeCover);
             this.tileFilterState = ITEM_FILTER_COVER.matches(tileCover) ? gateState(tileCover) : Fingerprints.UNKNOWN;
             this.pipeCoverState = coverState(pipeCover);
+            this.tileCoverState = coverState(tileCover);
             this.route = route;
             this.maxPerSecond = maxPerSecond;
             this.pipeCover = pipeCover;
@@ -125,6 +138,28 @@ final class GtRouteTable {
         this.expires = expires;
         this.simpleSource = simpleSource;
         this.routes = routes;
+        this.staticSignature = computeStaticSignature(routeList, routes);
+    }
+
+    private static long computeStaticSignature(@Nullable List<?> routeList, RouteEntry[] routes) {
+        if (routeList == null) {
+            return Fingerprints.UNKNOWN;
+        }
+        long sig = System.identityHashCode(routeList);
+        for (RouteEntry e : routes) {
+            sig = Fingerprints.combine(sig, System.identityHashCode(e.destTe));
+            sig = Fingerprints.combine(sig, System.identityHashCode(e.dest));
+            if (e.pipeCover != null) {
+                sig = Fingerprints.combine(sig, e.pipeCoverState);
+            }
+            if (e.tileCover != null) {
+                sig = Fingerprints.combine(sig, e.tileCoverState);
+            }
+            if (sig == Fingerprints.UNKNOWN) {
+                return sig;
+            }
+        }
+        return sig;
     }
 
     /** Set by insert(): a route was skipped because the pipe's per-second limit was reached. */
@@ -251,13 +286,19 @@ final class GtRouteTable {
     @Nullable
     static GtRouteTable get(IItemHandler handler) {
         try {
-            Object net = Reflect.invoke(handler, "getNet");
             long now = TickClock.now();
             GtRouteTable cached = TABLES.get(handler);
+            // Already validated this tick: every pre-check, type check and insert of the same
+            // tick shares it (they are many: one per item and consumer).
+            if (cached != null && cached.validatedTick == now) {
+                return cached;
+            }
+            Object net = Reflect.invoke(handler, "getNet");
             // Hot path: a live table for the same net. Route list changes inside the TTL are
             // accepted as stale for at most TTL ticks, like cover and destination presence.
             if (cached != null && cached.net == net && TickClock.isLive(now, cached.expires, TTL)
                     && !cached.pipe.isInvalid() && cached.destinationsValid()) {
+                cached.validatedTick = now;
                 return cached;
             }
             Object pipeObj = Reflect.field(handler, "pipe");
@@ -275,9 +316,13 @@ final class GtRouteTable {
             GtRouteTable table = cached;
             if (table != null && table.net == net && table.pipe == pipe && table.routeList == routeList
                     && TickClock.isLive(now, table.expires, TTL) && table.destinationsValid()) {
+                table.validatedTick = now;
                 return table;
             }
             table = build(net, pipe, facing, routeList, now + TTL);
+            if (table != null) {
+                table.validatedTick = now;
+            }
             if (TABLES.size() > 4096) {
                 TABLES.clear();
             }
@@ -410,41 +455,74 @@ final class GtRouteTable {
      * state we can hash cheaply); the caller bounds those with a maximum age.
      */
     long typeSignature() {
-        if (routeList == null) {
-            return Fingerprints.UNKNOWN;
+        long sig = staticSignature;
+        if (sig == Fingerprints.UNKNOWN) {
+            return sig;
         }
-        long sig = System.identityHashCode(routeList);
         for (RouteEntry e : routes) {
             if (e.dest == null) {
                 continue;
-            }
-            sig = Fingerprints.combine(sig, System.identityHashCode(e.destTe));
-            if (e.pipeCover != null) {
-                if (e.pipeCoverState == Fingerprints.UNKNOWN) {
-                    return Fingerprints.UNKNOWN;
-                }
-                sig = Fingerprints.combine(sig, e.pipeCoverState);
-            }
-            if (e.tileCover != null) {
-                if (ITEM_FILTER_COVER.matches(e.tileCover)) {
-                    if (e.tileFilterState == Fingerprints.UNKNOWN) {
-                        return Fingerprints.UNKNOWN;
-                    }
-                    sig = Fingerprints.combine(sig, e.tileFilterState);
-                } else {
-                    sig = Fingerprints.combine(sig, e.tileCover.getClass().getName().hashCode());
-                }
             }
             InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
             if (inv instanceof GtItemPipeHandler) {
                 continue; // nested pipe: always "may accept", nothing to track
             }
-            sig = Fingerprints.combine(sig, inv.typeSignature(e.dest));
+            long part = inv == GenericItemHandler.INSTANCE
+                    ? GenericItemHandler.contentSignature(e.dest) : inv.typeSignature(e.dest);
+            sig = Fingerprints.combine(sig, part);
             if (sig == Fingerprints.UNKNOWN) {
                 return sig;
             }
         }
         return sig;
+    }
+
+    /**
+     * Static half of {@link #mayAcceptType}: the routes whose filters and covers let this item
+     * through (GT route filters, target pipe cover, destination filter cover, a conveyor or
+     * robot arm's manual I/O rules on the destination). Depends only on what
+     * {@link #staticSignature} hashes, plus GT's live intermediate route filters, which the
+     * caller bounds with a maximum age. Indices into this table's routes.
+     */
+    int[] staticRoutes(ItemStack stack) throws Exception {
+        int[] out = new int[routes.length];
+        int n = 0;
+        for (int i = 0; i < routes.length; i++) {
+            RouteEntry e = routes[i];
+            if (e.dest == null || !matches(e, stack) || !coversPass(e, stack)) {
+                continue;
+            }
+            InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
+            if (inv == GenericItemHandler.INSTANCE && !GenericItemHandler.coverRulesPass(e.dest, stack)) {
+                continue;
+            }
+            out[n++] = i;
+        }
+        return n == out.length ? out : java.util.Arrays.copyOf(out, n);
+    }
+
+    /**
+     * Dynamic half of {@link #mayAcceptType} over the routes from {@link #staticRoutes}: can
+     * the destination's current contents take this item type (no empty slot and none of this
+     * item, a drawer locked to another item, an output bus)? Cheap: no filter is evaluated.
+     */
+    boolean mayAcceptContents(int[] staticRoutes, ItemStack stack) {
+        for (int i : staticRoutes) {
+            if (i >= routes.length) {
+                return true; // defensive: table changed under the same signature
+            }
+            RouteEntry e = routes[i];
+            InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
+            if (inv instanceof GtItemPipeHandler) {
+                return true;
+            }
+            boolean ok = inv == GenericItemHandler.INSTANCE
+                    ? GenericItemHandler.contentsMayAccept(e.dest, stack) : inv.mayAcceptType(e.dest, stack);
+            if (ok) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -456,22 +534,7 @@ final class GtRouteTable {
      * Throughput, blocked faces and source covers are ignored: they only narrow what passes.
      */
     boolean mayAcceptType(ItemStack stack) throws Exception {
-        for (RouteEntry e : routes) {
-            if (e.dest == null) {
-                continue;
-            }
-            if (!matches(e, stack)) {
-                continue;
-            }
-            if (!coversPass(e, stack)) {
-                continue;
-            }
-            InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
-            if (inv instanceof GtItemPipeHandler || inv.mayAcceptType(e.dest, stack)) {
-                return true;
-            }
-        }
-        return false;
+        return mayAcceptContents(staticRoutes(stack), stack);
     }
 
     /** The covers on this route (target pipe face, destination block) let the item through. */
