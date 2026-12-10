@@ -168,7 +168,7 @@ final class GtRouteTable {
     private static final GateMatcher PIPE_GATE_COVER = new GateMatcher();
 
     /** Hash of a gating pipe cover's saved state, or UNKNOWN when absent or unreadable. */
-    private static long gateState(@Nullable Object cover) {
+    static long gateState(@Nullable Object cover) {
         if (cover == null || !PIPE_GATE_COVER.matches(cover)) {
             return Fingerprints.UNKNOWN;
         }

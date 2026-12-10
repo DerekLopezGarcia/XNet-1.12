@@ -51,14 +51,76 @@ public class GenericItemHandler implements InventoryHandler {
         }
     }
 
+    /** The handler a GT item filter cover puts in front of a machine side (plain or ore dictionary filter). */
+    private static final Reflect.ClassMatcher GT_FILTERED =
+            new Reflect.ClassMatcher("gregtech.common.covers.CoverItemFilter$ItemHandlerFiltered");
+
+    /** The CoverItemFilter behind a filtered machine handler, or null. */
+    @Nullable
+    private static Object filterCover(@Nonnull IItemHandler handler) {
+        if (!GT_FILTERED.matches(handler)) {
+            return null;
+        }
+        try {
+            return Reflect.field(handler, "this$0");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** The inventory a filtered machine handler wraps (ItemHandlerDelegate.delegate). */
+    @Nonnull
+    private static IItemHandler unwrap(@Nonnull IItemHandler handler) {
+        try {
+            Object d = Reflect.field(handler, "delegate");
+            return d instanceof IItemHandler ? (IItemHandler) d : handler;
+        } catch (Throwable t) {
+            return handler;
+        }
+    }
+
+    /**
+     * Type-level checks for plain inventories reached directly (an XNet connector on a machine)
+     * or at the end of a GT route:
+     * - a GT item filter cover on that side: GT's ItemHandlerFiltered refuses everything in
+     *   FILTER_EXTRACT mode and whatever the filter (item list or ore dictionary expression,
+     *   black/whitelist) does not match;
+     * - a GT inventory with no insert slots (output bus): refuses everything.
+     * Anything else may accept.
+     */
     @Override
     public boolean mayAcceptType(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
+        Object cover = filterCover(handler);
+        if (cover != null) {
+            try {
+                if ("FILTER_EXTRACT".equals(String.valueOf(Reflect.invoke(cover, "getFilterMode")))) {
+                    return false;
+                }
+                Object match = Reflect.invoke(cover, "testItemStack", stack);
+                if (match instanceof Boolean && !(Boolean) match) {
+                    return false;
+                }
+            } catch (Throwable t) {
+                return true;
+            }
+            handler = unwrap(handler);
+        }
         return !insertsNothing(handler);
     }
 
+    /** The filter cover's saved state (mode, list or expression) and the no-insert flag. */
     @Override
     public long typeSignature(@Nonnull IItemHandler handler) {
-        return insertsNothing(handler) ? 1 : 0;
+        long sig = 0;
+        Object cover = filterCover(handler);
+        if (cover != null) {
+            sig = GtRouteTable.gateState(cover);
+            if (sig == Fingerprints.UNKNOWN) {
+                return sig;
+            }
+            handler = unwrap(handler);
+        }
+        return Fingerprints.combine(sig, insertsNothing(handler) ? 1 : 0);
     }
 
     @Override
