@@ -18,9 +18,11 @@ import java.util.concurrent.atomic.AtomicLong;
  *   while the table's {@link GtRouteTable#staticSignature} (route list, destinations, every
  *   cover's saved state, read once per table build) is unchanged and for at most
  *   {@link #MAX_AGE} ticks (GT evaluates filters on intermediate pipes live);
- * - dynamic, per call: whether one of those routes' destinations can take the item type
- *   with its current contents (drawer summary, full inventory, output bus). No filter runs
- *   here, so a machine whose inputs empty and refill no longer throws the memo away.
+ * - dynamic: whether one of those routes' destinations can take the item type with its
+ *   current contents (drawer summary, full inventory, output bus). No filter runs here. The
+ *   result is kept per item together with the pipe's type signature (route destinations'
+ *   content types, computed at most once per tick and pipe), so a retry while nothing changed
+ *   is two map lookups; when a machine empties or refills only this half is recomputed.
  *
  * Only ever says "no" for items no route could take: anything uncertain answers "may accept"
  * and goes through the normal pre-check and simulated insert. Server thread only.
@@ -30,7 +32,7 @@ final class GtTypeFilter {
     /** -Dxnet.hardFilter=false turns the type filter off. */
     static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("xnet.hardFilter"));
     /** Ticks a static answer is kept even with an unchanged signature (intermediate route filters). */
-    static final long MAX_AGE = Long.getLong("xnet.hardFilterMaxAge", 200L);
+    static final long MAX_AGE = Long.getLong("xnet.hardFilterMaxAge", 100L);
     private static final int MAX_ITEMS = 4096;
     private static final int MAX_PIPES = 4096;
 
@@ -41,10 +43,22 @@ final class GtTypeFilter {
     static final AtomicLong REJECTS = new AtomicLong();
     static final AtomicLong RESETS = new AtomicLong();
     static final AtomicLong UNTRACKED = new AtomicLong();
+    /** Dynamic halves recomputed (destination contents changed or untracked). */
+    static final AtomicLong DYNAMIC = new AtomicLong();
 
     private long signature = Fingerprints.UNKNOWN;
     private long born;
-    private final Map<DrawerSlotCache.ItemKey, int[]> routesByItem = new HashMap<>();
+    private final Map<DrawerSlotCache.ItemKey, Entry> routesByItem = new HashMap<>();
+
+    private static final class Entry {
+        final int[] routes;
+        long dynamicSignature = Fingerprints.UNKNOWN;
+        boolean answer;
+
+        Entry(int[] routes) {
+            this.routes = routes;
+        }
+    }
 
     private GtTypeFilter() {
     }
@@ -73,18 +87,31 @@ final class GtTypeFilter {
             f.signature = sig;
             f.born = now;
         }
-        int[] routes = f.routesByItem.get(DrawerSlotCache.ItemKey.lookup(stack));
-        if (routes == null) {
+        Entry entry = f.routesByItem.get(DrawerSlotCache.ItemKey.lookup(stack));
+        if (entry == null) {
             MISSES.incrementAndGet();
-            routes = table.staticRoutes(stack);
+            entry = new Entry(table.staticRoutes(stack));
             if (f.routesByItem.size() >= MAX_ITEMS) {
                 f.routesByItem.clear();
             }
-            f.routesByItem.put(new DrawerSlotCache.ItemKey(stack), routes);
+            f.routesByItem.put(new DrawerSlotCache.ItemKey(stack), entry);
         } else {
             HITS.incrementAndGet();
         }
-        boolean answer = routes.length > 0 && table.mayAcceptContents(routes, stack);
+        boolean answer;
+        if (entry.routes.length == 0) {
+            answer = false;
+        } else {
+            long dyn = Fingerprints.ofType(GtItemPipeHandler.INSTANCE, handler);
+            if (dyn != Fingerprints.UNKNOWN && dyn == entry.dynamicSignature) {
+                answer = entry.answer;
+            } else {
+                DYNAMIC.incrementAndGet();
+                answer = table.mayAcceptContents(entry.routes, stack);
+                entry.answer = answer;
+                entry.dynamicSignature = dyn;
+            }
+        }
         if (!answer) {
             REJECTS.incrementAndGet();
         }
@@ -97,6 +124,6 @@ final class GtTypeFilter {
 
     static String stats() {
         return "typeFilter[on=" + ENABLED + " hits=" + HITS.get() + " misses=" + MISSES.get()
-                + " rejects=" + REJECTS.get() + " resets=" + RESETS.get() + " untracked=" + UNTRACKED.get() + "]";
+                + " rejects=" + REJECTS.get() + " resets=" + RESETS.get() + " untracked=" + UNTRACKED.get() + " dynamic=" + DYNAMIC.get() + "]";
     }
 }
