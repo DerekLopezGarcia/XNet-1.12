@@ -85,7 +85,8 @@ public class GenericItemHandler implements InventoryHandler {
      * - a GT item filter cover on that side: GT's ItemHandlerFiltered refuses everything in
      *   FILTER_EXTRACT mode and whatever the filter (item list or ore dictionary expression,
      *   black/whitelist) does not match;
-     * - a GT inventory with no insert slots (output bus): refuses everything.
+     * - a GT inventory with no insert slots (output bus): refuses everything;
+     * - behind a filter cover on a GT pipe face: the pipe's own type filter (its routes).
      * Anything else may accept.
      */
     @Override
@@ -104,6 +105,10 @@ public class GenericItemHandler implements InventoryHandler {
                 return true;
             }
             handler = unwrap(handler);
+            if (GtItemPipeHandler.isGtPipeHandler(handler)) {
+                // Filter cover on a GT pipe face: the pipe's own type filter (its routes) next.
+                return GtItemPipeHandler.INSTANCE.mayAcceptType(handler, stack);
+            }
         }
         return !insertsNothing(handler);
     }
@@ -119,6 +124,9 @@ public class GenericItemHandler implements InventoryHandler {
                 return sig;
             }
             handler = unwrap(handler);
+            if (GtItemPipeHandler.isGtPipeHandler(handler)) {
+                return sig; // the pipe's routes are tracked by its own GtTypeFilter
+            }
         }
         return Fingerprints.combine(sig, insertsNothing(handler) ? 1 : 0);
     }
