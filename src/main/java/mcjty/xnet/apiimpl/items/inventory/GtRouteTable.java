@@ -375,20 +375,20 @@ final class GtRouteTable {
     // ------------------------------------------------------------------ queries
 
     /**
-     * Conservative pre-check: false only if no route can take any of the stack (filters
-     * reject it and plain destinations report they cannot accept it). Routes with covers are
-     * assumed to accept. Throughput is not considered.
+     * Conservative pre-check: false only if no route can take any of the stack. A route is
+     * out when GT's route filters, a filter/shutter (or conveyor/arm manual I/O) cover on the
+     * target pipe or an item filter cover on the destination block refuse the item, or when
+     * the destination reports it has no room (see {@link InventoryHandler#canAccept}; covers
+     * only narrow what GT inserts, so the destination's room is an upper bound for any
+     * cover). Throughput is not considered.
      */
     boolean mayAccept(ItemStack stack) throws Exception {
         for (RouteEntry e : routes) {
             if (e.dest == null) {
                 continue;
             }
-            if (!matches(e, stack)) {
+            if (!matches(e, stack) || !coversPass(e, stack)) {
                 continue;
-            }
-            if (e.pipeCover != null || e.tileCover != null) {
-                return true;
             }
             if (e.inventory == null || e.inventory.canAccept(e.dest, stack)) {
                 return true;
@@ -463,39 +463,8 @@ final class GtRouteTable {
             if (!matches(e, stack)) {
                 continue;
             }
-            if (e.pipeCover != null) {
-                // Same test as insert() and GT: the cover's handler wrapper decides from the
-                // cover's own state (filter/shutter; conveyor or robot arm only through their
-                // manual I/O mode). A robot arm's keep/transfer-exact only limits amounts and
-                // still inserts into the destination, so the destination check below applies.
-                testHandler.setStackInSlot(0, stack.copy());
-                try {
-                    Object cap = Reflect.invoke(e.pipeCover, "getCapability",
-                            CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, testHandler);
-                    boolean blocked = cap == null || (cap != testHandler
-                            && ((IItemHandler) cap).extractItem(0, stack.getCount(), true).isEmpty());
-                    if (blocked) {
-                        continue;
-                    }
-                } finally {
-                    testHandler.setStackInSlot(0, ItemStack.EMPTY);
-                }
-            }
-            // Other covers on the destination block (conveyor, robot arm in IMPORT mode) wrap
-            // the handler GT inserts into: the destination check below reads them.
-            if (e.tileCover != null && ITEM_FILTER_COVER.matches(e.tileCover)) {
-                // GT inserts through the handler this cover wraps (ItemHandlerFiltered): it
-                // refuses everything in FILTER_EXTRACT mode, and otherwise whatever the filter
-                // (item list or ore dictionary expression, black/whitelist) does not match.
-                // Read directly instead of through getCapability, which would replace the
-                // cover's cached wrapper.
-                if ("FILTER_EXTRACT".equals(String.valueOf(Reflect.invoke(e.tileCover, "getFilterMode")))) {
-                    continue;
-                }
-                Object match = Reflect.invoke(e.tileCover, "testItemStack", stack);
-                if (!(match instanceof Boolean) || !(Boolean) match) {
-                    continue;
-                }
+            if (!coversPass(e, stack)) {
+                continue;
             }
             InventoryHandler inv = e.inventory == null ? GenericItemHandler.INSTANCE : e.inventory;
             if (inv instanceof GtItemPipeHandler || inv.mayAcceptType(e.dest, stack)) {
@@ -503,6 +472,45 @@ final class GtRouteTable {
             }
         }
         return false;
+    }
+
+    /** The covers on this route (target pipe face, destination block) let the item through. */
+    private boolean coversPass(RouteEntry e, ItemStack stack) throws Exception {
+        if (e.pipeCover != null) {
+            // Same test as insert() and GT: the cover's handler wrapper decides from the
+            // cover's own state (filter/shutter; conveyor or robot arm only through their
+            // manual I/O mode). A robot arm's keep/transfer-exact only limits amounts and
+            // still inserts into the destination, so the destination check below applies.
+            testHandler.setStackInSlot(0, stack.copy());
+            try {
+                Object cap = Reflect.invoke(e.pipeCover, "getCapability",
+                        CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, testHandler);
+                boolean blocked = cap == null || (cap != testHandler
+                        && ((IItemHandler) cap).extractItem(0, stack.getCount(), true).isEmpty());
+                if (blocked) {
+                    return false;
+                }
+            } finally {
+                testHandler.setStackInSlot(0, ItemStack.EMPTY);
+            }
+        }
+        // Other covers on the destination block (conveyor, robot arm in IMPORT mode) wrap
+        // the handler GT inserts into: the destination check below reads them.
+        if (e.tileCover != null && ITEM_FILTER_COVER.matches(e.tileCover)) {
+            // GT inserts through the handler this cover wraps (ItemHandlerFiltered): it
+            // refuses everything in FILTER_EXTRACT mode, and otherwise whatever the filter
+            // (item list or ore dictionary expression, black/whitelist) does not match.
+            // Read directly instead of through getCapability, which would replace the
+            // cover's cached wrapper.
+            if ("FILTER_EXTRACT".equals(String.valueOf(Reflect.invoke(e.tileCover, "getFilterMode")))) {
+                return false;
+            }
+            Object match = Reflect.invoke(e.tileCover, "testItemStack", stack);
+            if (!(match instanceof Boolean) || !(Boolean) match) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean matches(RouteEntry e, ItemStack stack) throws Exception {

@@ -146,6 +146,128 @@ public class GenericItemHandler implements InventoryHandler {
         }
     }
 
+    /**
+     * The handler SuSy's restrictive cover puts in front of a side. It only narrows: an item
+     * already somewhere in the inventory may only go into the slots that hold it (never into
+     * an empty one), and nothing goes into a slot holding another item.
+     */
+    private static final Reflect.ClassMatcher SUSY_RESTRICTIVE =
+            new Reflect.ClassMatcher("supersymmetry.common.covers.CoverRestrictive$ItemHandlerRestrictive");
+
+    /** -Dxnet.roomPrecheck=false turns the "no room for this item" pre-check off. */
+    static final boolean ROOM_PRECHECK =
+            !"false".equalsIgnoreCase(System.getProperty("xnet.roomPrecheck"));
+
+    /**
+     * Handlers whose insert behaviour is known exactly: Forge's ItemStackHandler (and
+     * subclasses such as GT's buffers and machine slots) as long as they do not override how
+     * items are inserted, stacked or reported. A slot then takes an item only if it is empty
+     * or holds the same item below min(slot limit, max stack size); isItemValid can only
+     * refuse more. Anything else (voiding chests, virtual slots, other mods) is never judged.
+     */
+    private static final ClassValue<Boolean> PLAIN_STACK_HANDLER = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (!net.minecraftforge.items.ItemStackHandler.class.isAssignableFrom(type)) {
+                return Boolean.FALSE;
+            }
+            return declaredByStackHandler(type, "insertItem", int.class, ItemStack.class, boolean.class)
+                    && declaredByStackHandler(type, "getStackLimit", int.class, ItemStack.class)
+                    && declaredByStackHandler(type, "getStackInSlot", int.class)
+                    && declaredByStackHandler(type, "getSlots");
+        }
+    };
+
+    private static boolean declaredByStackHandler(Class<?> type, String name, Class<?>... params) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            try {
+                c.getDeclaredMethod(name, params);
+                return c == net.minecraftforge.items.ItemStackHandler.class;
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** GT's ItemHandlerList (exact class): slots, limits and inserts go to its backing handlers. */
+    private static boolean isPlain(@Nonnull IItemHandler handler, int depth) {
+        if (PLAIN_STACK_HANDLER.get(handler.getClass())) {
+            return true;
+        }
+        if (depth < 3 && handler.getClass().getName().equals("gregtech.api.capability.impl.ItemHandlerList")) {
+            try {
+                Object backing = Reflect.invoke(handler, "getBackingHandlers");
+                if (!(backing instanceof java.util.Collection)) {
+                    return false;
+                }
+                for (Object h : (java.util.Collection<?>) backing) {
+                    if (!(h instanceof IItemHandler) || !isPlain((IItemHandler) h, depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * False only when the item certainly does not fit anywhere, whatever isItemValid says:
+     * every insertable slot is either occupied by another item or holds this item at its
+     * limit. Behind a restrictive cover an item already present anywhere (output slots
+     * included, as the cover scans them) may not take an empty slot. True when unsure.
+     */
+    static boolean hasRoomFor(@Nonnull IItemHandler handler, @Nonnull ItemStack stack, boolean restrictive) {
+        IItemHandler scan = insertSide(handler);
+        if (!isPlain(scan, 0)) {
+            return true;
+        }
+        int n = scan.getSlots();
+        if (n <= 0 || n > MAX_SCAN_SLOTS) {
+            return true;
+        }
+        boolean anyEmpty = false;
+        boolean present = false;
+        for (int i = 0; i < n; i++) {
+            ItemStack s = scan.getStackInSlot(i);
+            if (s.isEmpty()) {
+                anyEmpty = true;
+            } else if (ItemHandlerHelper.canItemStacksStack(s, stack)) {
+                present = true;
+                if (s.getCount() < Math.min(scan.getSlotLimit(i), stack.getMaxStackSize())) {
+                    return true;
+                }
+            }
+        }
+        if (!anyEmpty) {
+            return false;
+        }
+        if (!restrictive) {
+            return true;
+        }
+        if (present) {
+            return false;
+        }
+        if (scan != handler) {
+            // The restrictive cover also sees the export slots of a GT machine.
+            int all = handler.getSlots();
+            if (all > MAX_SCAN_SLOTS) {
+                return true;
+            }
+            for (int i = 0; i < all; i++) {
+                ItemStack s = handler.getStackInSlot(i);
+                if (!s.isEmpty() && ItemHandlerHelper.canItemStacksStack(s, stack)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /** The CoverItemFilter behind a filtered machine handler, or null. */
     @Nullable
     private static Object filterCover(@Nonnull IItemHandler handler) {
@@ -227,6 +349,9 @@ public class GenericItemHandler implements InventoryHandler {
                 return GtItemPipeHandler.INSTANCE.mayAcceptType(handler, stack);
             }
         }
+        if (SUSY_RESTRICTIVE.matches(handler)) {
+            handler = unwrap(handler); // only narrows: the inventory's own rules apply
+        }
         return !insertsNothing(handler) && !fullOfOtherTypes(handler, stack);
     }
 
@@ -252,6 +377,9 @@ public class GenericItemHandler implements InventoryHandler {
             if (GtItemPipeHandler.isGtPipeHandler(handler)) {
                 return sig; // the pipe's routes are tracked by its own GtTypeFilter
             }
+        }
+        if (SUSY_RESTRICTIVE.matches(handler)) {
+            handler = unwrap(handler);
         }
         sig = Fingerprints.combine(sig, insertsNothing(handler) ? 1 : 0);
         return Fingerprints.combine(sig, contentTypes(handler));
@@ -310,19 +438,33 @@ public class GenericItemHandler implements InventoryHandler {
 
     @Override
     public boolean canAccept(@Nonnull IItemHandler handler, @Nonnull ItemStack stack) {
-        // A GT pipe face behind a filter cover, conveyor or robot arm: the cover itself was
-        // checked by mayAcceptType; whether a route has room is the pipe's own pre-check.
-        if (conveyorCover(handler) != null || filterCover(handler) != null) {
-            IItemHandler inner = handler;
-            for (int depth = 0; depth < 2 && (conveyorCover(inner) != null || filterCover(inner) != null); depth++) {
+        // Peel the GT and SuSy cover wrappers (filter, conveyor/robot arm, restrictive). The
+        // covers' own rules are checked by mayAcceptType; here only room matters.
+        IItemHandler inner = handler;
+        boolean restrictive = false;
+        for (int depth = 0; depth < 3; depth++) {
+            if (conveyorCover(inner) != null || filterCover(inner) != null) {
                 inner = unwrap(inner);
-            }
-            if (GtItemPipeHandler.isGtPipeHandler(inner)) {
-                return GtItemPipeHandler.INSTANCE.canAccept(inner, stack);
+            } else if (SUSY_RESTRICTIVE.matches(inner)) {
+                restrictive = true;
+                inner = unwrap(inner);
+            } else {
+                break;
             }
         }
-        // Unknown inventory: never skip on a guess, the simulated insert decides.
-        return true;
+        // A GT pipe face behind such a cover: whether a route has room is the pipe's own pre-check.
+        if (inner != handler && GtItemPipeHandler.isGtPipeHandler(inner)) {
+            return GtItemPipeHandler.INSTANCE.canAccept(inner, stack);
+        }
+        if (!ROOM_PRECHECK || stack.isEmpty()) {
+            return true;
+        }
+        try {
+            return hasRoomFor(inner, stack, restrictive);
+        } catch (Throwable t) {
+            // Unknown inventory: never skip on a guess, the simulated insert decides.
+            return true;
+        }
     }
 
     @Override
