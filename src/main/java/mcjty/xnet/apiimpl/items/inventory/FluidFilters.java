@@ -55,6 +55,8 @@ public final class FluidFilters {
             new Reflect.ClassMatcher("gregtech.common.covers.CoverFluidFilter$FluidHandlerFiltered");
     private static final Reflect.ClassMatcher GT_PUMP_WRAPPER =
             new Reflect.ClassMatcher("gregtech.common.covers.CoverPump$CoverableFluidHandlerWrapper");
+    private static final String GT_HATCH_TANK =
+            "gregtech.common.metatileentities.multi.multiblockpart.MetaTileEntityFluidHatch$HatchFluidTank";
     private static final String GT_FLUID_PROXY = "gregtech.api.capability.impl.FluidHandlerProxy";
     private static final String GT_TANK_LIST = "gregtech.api.capability.impl.FluidTankList";
     static final String SUSY_PIPE_HANDLER = "supersymmetry.common.pipelike.tanklessfluid.net.FluidNetHandler";
@@ -322,7 +324,10 @@ public final class FluidFilters {
                 return Boolean.FALSE;
             }
             return declaredByFluidTank(type, "fill", FluidStack.class, boolean.class)
-                    && declaredByFluidTank(type, "fillInternal", FluidStack.class, boolean.class)
+                    && (declaredByFluidTank(type, "fillInternal", FluidStack.class, boolean.class)
+                        // GT fluid hatch tank: fillInternal only adds the output hatch lock on top of
+                        // Forge's; the lock itself is canFillFluidType, which the checks honour.
+                        || GT_HATCH_TANK.equals(type.getName()))
                     && declaredByFluidTank(type, "getFluid")
                     && declaredByFluidTank(type, "getCapacity");
         }
