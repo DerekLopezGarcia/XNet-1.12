@@ -11,6 +11,8 @@ import mcjty.xnet.api.gui.IEditorGui;
 import mcjty.xnet.api.gui.IndicatorIcon;
 import mcjty.xnet.api.helper.DefaultChannelSettings;
 import mcjty.xnet.apiimpl.EnumStringTranslators;
+import mcjty.xnet.apiimpl.items.inventory.FluidFilters;
+import mcjty.xnet.apiimpl.items.inventory.InsertDebugStats;
 import mcjty.xnet.api.keys.SidedConsumer;
 import mcjty.xnet.config.ConfigSetup;
 import net.minecraft.nbt.NBTTagCompound;
@@ -105,6 +107,10 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     public static final AtomicLong FLUID_REAL_FILLS = new AtomicLong();
     public static final AtomicLong FLUID_HANDLER_CACHE_HITS = new AtomicLong();
     public static final AtomicLong FLUID_HANDLER_CACHE_MISSES = new AtomicLong();
+    public static final AtomicLong FLUID_TYPE_SKIPS = new AtomicLong();
+    public static final AtomicLong FLUID_ROOM_SKIPS = new AtomicLong();
+    public static final AtomicLong FLUID_PIPE_SIMULATES = new AtomicLong();
+    public static final AtomicLong FLUID_OTHER_SIMULATES = new AtomicLong();
 
     public ChannelMode getChannelMode() {
         return channelMode;
@@ -342,6 +348,13 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
             if (consumerMatcher == null || consumerMatcher.equals(stack)) {
                 if (row != null && now < row.until[i] && row.epoch[i] == consumerEpoch[i]) {
                     FLUID_CACHE_SKIPS.incrementAndGet();
+                    if (InsertDebugStats.isEnabled()) {
+                        BlockPos cp = getCachedConsumerPos(context, consumer.getConsumerId());
+                        if (cp != null) {
+                            InsertDebugStats.recordFluid(world.provider.getDimension(), cp.offset(consumer.getSide()),
+                                    negativeSkipId(consumer), stack, InsertDebugStats.Kind.SKIP_NEGATIVE);
+                        }
+                    }
                     continue;
                 }
                 BlockPos consumerPos = getCachedConsumerPos(context, consumer.getConsumerId());
@@ -377,7 +390,24 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                         FluidStack copy = stack.copy();
                         copy.amount = toinsert;
 
-                        int filled = handler.fill(copy, false);
+                        boolean pipe = FluidFilters.isTanklessPipe(handler);
+                        int pre = FluidFilters.precheck(handler, copy);
+                        int filled;
+                        if (pre != FluidFilters.PASS) {
+                            (pre == FluidFilters.TYPE_REJECT ? FLUID_TYPE_SKIPS : FLUID_ROOM_SKIPS).incrementAndGet();
+                            if (InsertDebugStats.isEnabled()) {
+                                InsertDebugStats.recordFluid(world.provider.getDimension(), pos,
+                                        pipe ? "fluid_pipe" : "fluid", stack, InsertDebugStats.Kind.SKIP_PRECHECK);
+                            }
+                            filled = 0;
+                        } else {
+                            (pipe ? FLUID_PIPE_SIMULATES : FLUID_OTHER_SIMULATES).incrementAndGet();
+                            if (InsertDebugStats.isEnabled()) {
+                                InsertDebugStats.recordFluid(world.provider.getDimension(), pos,
+                                        pipe ? "fluid_pipe" : "fluid", stack, InsertDebugStats.Kind.SIM_OTHER);
+                            }
+                            filled = handler.fill(copy, false);
+                        }
                         if (filled > 0) {
                             FLUID_SIMULATED_FILLS.incrementAndGet();
                             // No rejection of this fluid was live for this consumer (it would
@@ -548,35 +578,62 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     private IFluidHandler resolveFluidHandler(World world, SidedConsumer consumer, BlockPos targetPos, EnumFacing facing) {
         long now = world.getTotalWorldTime();
         CachedFluidHandler cached = handlerCache.get(consumer);
-        if (cached != null && mcjty.xnet.apiimpl.items.inventory.TickClock.isLive(now, cached.expires, HANDLER_CACHE_TTL)
-                && cached.side == facing
-                && cached.te != null && !cached.te.isInvalid() && cached.te.getWorld() == world
-                && cached.handler != null) {
-            FLUID_HANDLER_CACHE_HITS.incrementAndGet();
-            return cached.handler;
+        if (cached != null && cached.side == facing && cached.world == world) {
+            if (cached.checkedTick == now) {
+                // Already validated this tick (simulate, real fill and extract share it).
+                FLUID_HANDLER_CACHE_HITS.incrementAndGet();
+                return cached.handler;
+            }
+            if (cached.handler != null
+                    && mcjty.xnet.apiimpl.items.inventory.TickClock.isLive(now, cached.expires, HANDLER_CACHE_TTL)
+                    && cached.te != null && !cached.te.isInvalid() && cached.te.getWorld() == world) {
+                cached.checkedTick = now;
+                FLUID_HANDLER_CACHE_HITS.incrementAndGet();
+                return cached.handler;
+            }
+            if (cached.handler == null
+                    && mcjty.xnet.apiimpl.items.inventory.TickClock.isLive(now, cached.expires, NULL_HANDLER_TTL)) {
+                // No handler there a moment ago: do not ask the world again on every call.
+                cached.checkedTick = now;
+                FLUID_HANDLER_CACHE_HITS.incrementAndGet();
+                return null;
+            }
         }
         FLUID_HANDLER_CACHE_MISSES.incrementAndGet();
         TileEntity te = world.getTileEntity(targetPos);
-        if (te == null || te.isInvalid()) {
-            handlerCache.remove(consumer);
-            return null;
-        }
-        IFluidHandler handler = getFluidHandlerAt(te, facing);
-        if (handler != null) {
-            handlerCache.put(consumer, new CachedFluidHandler(te, handler, facing, now + HANDLER_CACHE_TTL));
-        } else {
-            handlerCache.remove(consumer);
-        }
+        IFluidHandler handler = te == null || te.isInvalid() ? null : getFluidHandlerAt(te, facing);
+        CachedFluidHandler fresh = handler != null
+                ? new CachedFluidHandler(world, te, handler, facing, now + HANDLER_CACHE_TTL)
+                : new CachedFluidHandler(world, null, null, facing, now + NULL_HANDLER_TTL);
+        fresh.checkedTick = now;
+        handlerCache.put(consumer, fresh);
         return handler;
     }
 
+    /** Stats id of a consumer's last resolved handler, for negative-cache skips (stats only). */
+    @Nullable
+    private String negativeSkipId(SidedConsumer consumer) {
+        CachedFluidHandler c = handlerCache.get(consumer);
+        if (c == null || c.handler == null) {
+            return null;
+        }
+        return FluidFilters.isTanklessPipe(c.handler) ? "fluid_pipe" : "fluid";
+    }
+
+    /** Ticks a "no fluid handler at this side" answer is kept (a block placed there shows up within 1 s). */
+    private static final long NULL_HANDLER_TTL = 20;
+
     private static final class CachedFluidHandler {
-        private final TileEntity te;
-        private final IFluidHandler handler;
+        private final World world;
+        @Nullable private final TileEntity te;
+        @Nullable private final IFluidHandler handler;
         private final EnumFacing side;
         private final long expires;
+        private long checkedTick = Long.MIN_VALUE;
 
-        private CachedFluidHandler(TileEntity te, IFluidHandler handler, EnumFacing side, long expires) {
+        private CachedFluidHandler(World world, @Nullable TileEntity te, @Nullable IFluidHandler handler,
+                                   EnumFacing side, long expires) {
+            this.world = world;
             this.te = te;
             this.handler = handler;
             this.side = side;

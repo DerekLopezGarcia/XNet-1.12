@@ -87,7 +87,8 @@ public final class InsertDebugStats {
     }
 
     private static final class ItemKey {
-        final Item item;
+        /** An Item, or a Fluid for fluid channel events. */
+        final Object item;
         final int meta;
         final int nbtHash;
 
@@ -96,6 +97,12 @@ public final class InsertDebugStats {
             this.meta = stack.getMetadata();
             NBTTagCompound tag = stack.getTagCompound();
             this.nbtHash = tag == null ? 0 : tag.hashCode();
+        }
+
+        ItemKey(net.minecraftforge.fluids.FluidStack fluid) {
+            this.item = fluid.getFluid();
+            this.meta = 0;
+            this.nbtHash = fluid.tag == null ? 0 : fluid.tag.hashCode();
         }
 
         @Override
@@ -113,7 +120,9 @@ public final class InsertDebugStats {
         }
 
         String name() {
-            String s = item.getRegistryName() + ":" + meta;
+            String s = item instanceof Item ? ((Item) item).getRegistryName() + ":" + meta
+                    : item instanceof net.minecraftforge.fluids.Fluid
+                    ? "fluid:" + ((net.minecraftforge.fluids.Fluid) item).getName() : String.valueOf(item);
             return nbtHash == 0 ? s : s + " nbt#" + Integer.toHexString(nbtHash);
         }
     }
@@ -123,6 +132,24 @@ public final class InsertDebugStats {
         if (!enabled || pos == null || stack.isEmpty()) {
             return;
         }
+        record(dim, pos, handlerId, new ItemKey(stack), kind);
+    }
+
+    /**
+     * Record one fluid channel event against the consumer's destination block. Handler ids:
+     * "fluid_pipe" (SuSy tankless pipe), "fluid" (anything else). SIM_OTHER = a simulated fill
+     * that really ran, SKIP_NEGATIVE / SKIP_PRECHECK = avoided by the negative cache / the
+     * type or room pre-check.
+     */
+    public static void recordFluid(int dim, BlockPos pos, String handlerId,
+                                   @javax.annotation.Nullable net.minecraftforge.fluids.FluidStack fluid, Kind kind) {
+        if (!enabled || pos == null || fluid == null || fluid.getFluid() == null) {
+            return;
+        }
+        record(dim, pos, handlerId, new ItemKey(fluid), kind);
+    }
+
+    private static void record(int dim, BlockPos pos, String handlerId, ItemKey itemKey, Kind kind) {
         Long2ObjectOpenHashMap<Dest> byPos = BY_DIM.get(dim);
         if (byPos == null) {
             byPos = new Long2ObjectOpenHashMap<>();
@@ -143,7 +170,6 @@ public final class InsertDebugStats {
             dest.handlerId = handlerId;
         }
         dest.counts[kind.ordinal()]++;
-        ItemKey itemKey = new ItemKey(stack);
         long[] perItem = dest.items.get(itemKey);
         if (perItem == null) {
             boolean sim = kind == Kind.SIM_GT_NATIVE || kind == Kind.SIM_ROUTE_TABLE || kind == Kind.SIM_OTHER;

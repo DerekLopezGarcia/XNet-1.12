@@ -18,6 +18,8 @@
 //             precheck = destination handler said it cannot accept the item)
 
 import mcjty.xnet.apiimpl.items.ItemChannelSettings
+import mcjty.xnet.apiimpl.fluids.FluidChannelSettings
+import mcjty.xnet.apiimpl.items.inventory.FluidFilters
 import mcjty.xnet.apiimpl.items.inventory.InsertDebugStats
 import mcjty.xnet.apiimpl.items.inventory.InventoryHandlerRegistry
 import com.cleanroommc.groovyscript.compat.vanilla.VanillaModule
@@ -50,6 +52,18 @@ VanillaModule.INSTANCE.command.registerCommand('xnetpipestats', '/xnetpipestats 
                     ' simIns=' + ItemChannelSettings.SIMULATED_INSERTS.get() +
                     ' realIns=' + ItemChannelSettings.REAL_INSERTS.get())
             sender.sendMessage('Handlers: ' + InventoryHandlerRegistry.stats())
+            sender.sendMessage('XNet fluids sim=' + FluidChannelSettings.FLUID_SIMULATE_CALLS.get() +
+                    ' checks=' + FluidChannelSettings.FLUID_CONSUMER_CHECKS.get() +
+                    ' negSkips=' + FluidChannelSettings.FLUID_CACHE_SKIPS.get() +
+                    ' typeSkips=' + FluidChannelSettings.FLUID_TYPE_SKIPS.get() +
+                    ' roomSkips=' + FluidChannelSettings.FLUID_ROOM_SKIPS.get() +
+                    ' pipeSim=' + FluidChannelSettings.FLUID_PIPE_SIMULATES.get() +
+                    ' otherSim=' + FluidChannelSettings.FLUID_OTHER_SIMULATES.get() +
+                    ' simFills=' + FluidChannelSettings.FLUID_SIMULATED_FILLS.get() +
+                    ' realFills=' + FluidChannelSettings.FLUID_REAL_FILLS.get() +
+                    ' handlerHits=' + FluidChannelSettings.FLUID_HANDLER_CACHE_HITS.get() +
+                    ' handlerMisses=' + FluidChannelSettings.FLUID_HANDLER_CACHE_MISSES.get())
+            sender.sendMessage(FluidFilters.stats())
             break
         case 'dump':
             int top = args.length > 1 ? Integer.parseInt(args[1]) : 10
