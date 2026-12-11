@@ -397,14 +397,14 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                             (pre == FluidFilters.TYPE_REJECT ? FLUID_TYPE_SKIPS : FLUID_ROOM_SKIPS).incrementAndGet();
                             if (InsertDebugStats.isEnabled()) {
                                 InsertDebugStats.recordFluid(world.provider.getDimension(), pos,
-                                        pipe ? "fluid_pipe" : "fluid", stack, InsertDebugStats.Kind.SKIP_PRECHECK);
+                                        pipe ? "fluid_pipe" : "fluid", stack, InsertDebugStats.Kind.SKIP_PRECHECK, handler);
                             }
                             filled = 0;
                         } else {
                             (pipe ? FLUID_PIPE_SIMULATES : FLUID_OTHER_SIMULATES).incrementAndGet();
                             if (InsertDebugStats.isEnabled()) {
                                 InsertDebugStats.recordFluid(world.provider.getDimension(), pos,
-                                        pipe ? "fluid_pipe" : "fluid", stack, InsertDebugStats.Kind.SIM_OTHER);
+                                        pipe ? "fluid_pipe" : "fluid", stack, InsertDebugStats.Kind.SIM_OTHER, handler);
                             }
                             filled = handler.fill(copy, false);
                         }

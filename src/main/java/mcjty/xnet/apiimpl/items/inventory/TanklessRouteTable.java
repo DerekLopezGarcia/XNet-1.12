@@ -385,6 +385,58 @@ final class TanklessRouteTable {
         return e.routes.length > 0 && table.roomFor(e.routes, fluid);
     }
 
+    /** Where this pipe face's routes end, grouped; "?" marks destinations the precheck cannot read. */
+    static String describe(IFluidHandler handler) {
+        try {
+            TanklessRouteTable table = get(handler);
+            if (table == null) {
+                return "(no route table)";
+            }
+            Map<String, int[]> groups = new java.util.LinkedHashMap<>();
+            Map<String, String> firstPos = new HashMap<>();
+            for (Route r : table.routes) {
+                String block;
+                if (r.destTe != null) {
+                    String id = String.valueOf(r.destTe.getWorld().getBlockState(r.destTe.getPos()).getBlock().getRegistryName());
+                    try {
+                        Object mte = Reflect.invoke(r.destTe, "getMetaTileEntity");
+                        if (mte != null) {
+                            id = String.valueOf(Reflect.invoke(mte, "getMetaFullName"));
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    block = id;
+                } else {
+                    block = "no-tile";
+                }
+                String cls = r.dest == null ? "null" : r.dest.getClass().getSimpleName();
+                boolean known = r.dest != null && (FluidFilters.isTanklessPipe(r.dest) || FluidFilters.understood(r.dest));
+                String key = block + " [" + cls + (known ? "" : " ?") + "]";
+                groups.computeIfAbsent(key, k -> new int[1])[0]++;
+                if (r.destTe != null) {
+                    firstPos.putIfAbsent(key, r.destTe.getPos().getX() + "," + r.destTe.getPos().getY() + "," + r.destTe.getPos().getZ());
+                }
+            }
+            StringBuilder sb = new StringBuilder().append(table.routes.length).append(" routes:");
+            int n = 0;
+            for (Map.Entry<String, int[]> e : groups.entrySet()) {
+                if (n++ >= 12) {
+                    sb.append(" ... ").append(groups.size() - 12).append(" more");
+                    break;
+                }
+                sb.append(' ').append(e.getKey()).append(" x").append(e.getValue()[0]);
+                String p = firstPos.get(e.getKey());
+                if (p != null) {
+                    sb.append(" @").append(p);
+                }
+                sb.append(';');
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "(error " + t + ")";
+        }
+    }
+
     static String stats() {
         return "tankless[tables=" + TABLES.size() + " builds=" + BUILDS.get() + " hits=" + HITS.get()
                 + " misses=" + MISSES.get() + " resets=" + RESETS.get() + " dynamic=" + DYNAMIC.get()

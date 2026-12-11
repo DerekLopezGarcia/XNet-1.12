@@ -70,6 +70,8 @@ public final class InsertDebugStats {
         final Map<ItemKey, long[]> items = new HashMap<>();
         /** Simulations of items that hit the per-destination cap and are not listed. */
         long untrackedSims;
+        /** Last fluid handler seen here (fluid destinations only), to describe pipe routes in dumps. */
+        java.lang.ref.WeakReference<net.minecraftforge.fluids.capability.IFluidHandler> fluidHandler;
 
         Dest(int dim, long pos) {
             this.dim = dim;
@@ -147,6 +149,21 @@ public final class InsertDebugStats {
             return;
         }
         record(dim, pos, handlerId, new ItemKey(fluid), kind);
+    }
+
+    /** As above, also remembering the destination handler so a dump can list a pipe's routes. */
+    public static void recordFluid(int dim, BlockPos pos, String handlerId,
+                                   @javax.annotation.Nullable net.minecraftforge.fluids.FluidStack fluid, Kind kind,
+                                   @javax.annotation.Nullable net.minecraftforge.fluids.capability.IFluidHandler handler) {
+        recordFluid(dim, pos, handlerId, fluid, kind);
+        if (!enabled || pos == null || handler == null) {
+            return;
+        }
+        Long2ObjectOpenHashMap<Dest> byPos = BY_DIM.get(dim);
+        Dest dest = byPos == null ? null : byPos.get(pos.toLong());
+        if (dest != null && (dest.fluidHandler == null || dest.fluidHandler.get() != handler)) {
+            dest.fluidHandler = new java.lang.ref.WeakReference<>(handler);
+        }
     }
 
     private static void record(int dim, BlockPos pos, String handlerId, ItemKey itemKey, Kind kind) {
@@ -241,6 +258,10 @@ public final class InsertDebugStats {
             out.add("#" + n + " dim " + d.dim + " (" + p.getX() + "," + p.getY() + "," + p.getZ() + ") "
                     + d.handlerId + ": " + format(d.counts)
                     + (d.untrackedSims > 0 ? " untrackedSims=" + d.untrackedSims : ""));
+            net.minecraftforge.fluids.capability.IFluidHandler fh = d.fluidHandler == null ? null : d.fluidHandler.get();
+            if (fh != null && FluidFilters.isTanklessDestination(fh)) {
+                out.add("    routes: " + TanklessRouteTable.describe(FluidFilters.peel(fh)));
+            }
             List<Map.Entry<ItemKey, long[]>> items = new ArrayList<>(d.items.entrySet());
             items.sort((a, b) -> Long.compare(noSkip(b.getValue()), noSkip(a.getValue())));
             int m = 0;

@@ -403,6 +403,11 @@ public final class FluidFilters {
         }
     }
 
+    /** True when the precheck can read this destination's tanks. */
+    static boolean understood(@Nonnull IFluidHandler handler) {
+        return tanks(peel(handler), 1) != null;
+    }
+
     /** Type level: some tank is empty or already holds this fluid. True when not understood. */
     static boolean typeMayAccept(@Nonnull IFluidHandler handler, @Nonnull FluidStack fluid, int depth) {
         FluidTank[] tanks = tanks(peel(handler), depth);
@@ -411,7 +416,7 @@ public final class FluidFilters {
         }
         for (FluidTank t : tanks) {
             FluidStack in = t.getFluid();
-            if (in == null || in.isFluidEqual(fluid)) {
+            if (in == null ? fillableType(t, fluid) : in.isFluidEqual(fluid)) {
                 return true;
             }
         }
@@ -426,11 +431,24 @@ public final class FluidFilters {
         }
         for (FluidTank t : tanks) {
             FluidStack in = t.getFluid();
-            if (in == null || (in.isFluidEqual(fluid) && in.amount < t.getCapacity())) {
+            if (in == null ? fillableType(t, fluid) : in.isFluidEqual(fluid) && in.amount < t.getCapacity()) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Forge's FluidTank.fill refuses a fluid when canFillFluidType is false; GT's machine input
+     * tanks (FilteredFluidHandler) answer it from the recipe map, so an empty input tank of a
+     * machine with no recipe for this fluid takes nothing. True when the check throws.
+     */
+    private static boolean fillableType(@Nonnull FluidTank tank, @Nonnull FluidStack fluid) {
+        try {
+            return tank.getCapacity() > 0 && tank.canFillFluidType(fluid);
+        } catch (Throwable t) {
+            return true;
+        }
     }
 
     /** Changes when {@link #typeMayAccept} can answer differently (which fluid each tank holds). */
