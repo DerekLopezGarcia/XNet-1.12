@@ -364,6 +364,7 @@ public final class FluidFilters {
             if (GT_TANK_LIST.equals(name)) {
                 // FluidTankList's entries are a final array: resolve them once per list.
                 FluidTank[] known = LIST_TANKS.get(handler);
+                lastDistinct = Boolean.TRUE.equals(LIST_DISTINCT.get(handler));
                 if (known != null) {
                     return known == UNREADABLE ? null : known;
                 }
@@ -371,6 +372,13 @@ public final class FluidFilters {
                     LIST_TANKS.clear();
                 }
                 FluidTank[] resolved = listTanks(handler);
+                boolean distinct = false;
+                try {
+                    distinct = Boolean.FALSE.equals(Reflect.invoke(handler, "allowSameFluidFill"));
+                } catch (Throwable ignored) {
+                }
+                LIST_DISTINCT.put(handler, distinct);
+                lastDistinct = distinct;
                 LIST_TANKS.put(handler, resolved == null ? UNREADABLE : resolved);
                 return resolved;
             }
@@ -383,6 +391,13 @@ public final class FluidFilters {
     /** Marker for a tank list we cannot read (an empty list is a real answer: it takes nothing). */
     private static final FluidTank[] UNREADABLE = new FluidTank[0];
     private static final Map<Object, FluidTank[]> LIST_TANKS = new WeakHashMap<>();
+    private static final Map<Object, Boolean> LIST_DISTINCT = new WeakHashMap<>();
+    /**
+     * Set by {@link #tanks}: the tanks come from a GT FluidTankList built with
+     * allowSameFluidFill=false. GT then fills a fluid that some tank already holds only into the
+     * tanks holding it, never into an empty one (FluidTankList.fill). Server thread only.
+     */
+    private static boolean lastDistinct;
 
     @Nullable
     private static FluidTank[] listTanks(@Nonnull Object handler) {
@@ -416,14 +431,32 @@ public final class FluidFilters {
 
     /** Type level: some tank is empty or already holds this fluid. True when not understood. */
     static boolean typeMayAccept(@Nonnull IFluidHandler handler, @Nonnull FluidStack fluid, int depth) {
+        return check(handler, fluid, depth, false);
+    }
+
+    private static boolean check(@Nonnull IFluidHandler handler, @Nonnull FluidStack fluid, int depth, boolean room) {
+        lastDistinct = false;
         FluidTank[] tanks = tanks(peel(handler), depth);
+        boolean distinct = lastDistinct;
         if (tanks == null) {
             return true;
         }
         // No tanks at all (e.g. the input side of a GT output hatch): fills always return 0.
+        boolean holdsIt = false;
         for (FluidTank t : tanks) {
             FluidStack in = t.getFluid();
-            if (in == null ? fillableType(t, fluid) : in.isFluidEqual(fluid)) {
+            if (in != null && in.isFluidEqual(fluid)) {
+                if (!room || in.amount < t.getCapacity()) {
+                    return true;
+                }
+                holdsIt = true;
+            }
+        }
+        if (distinct && holdsIt) {
+            return false; // GT will not open an empty tank for a fluid it already holds
+        }
+        for (FluidTank t : tanks) {
+            if (t.getFluid() == null && fillableType(t, fluid)) {
                 return true;
             }
         }
@@ -432,18 +465,7 @@ public final class FluidFilters {
 
     /** Room: some tank is empty, or holds this fluid below capacity. True when not understood. */
     static boolean hasRoom(@Nonnull IFluidHandler handler, @Nonnull FluidStack fluid, int depth) {
-        FluidTank[] tanks = tanks(peel(handler), depth);
-        if (tanks == null) {
-            return true;
-        }
-        // No tanks at all (e.g. the input side of a GT output hatch): fills always return 0.
-        for (FluidTank t : tanks) {
-            FluidStack in = t.getFluid();
-            if (in == null ? fillableType(t, fluid) : in.isFluidEqual(fluid) && in.amount < t.getCapacity()) {
-                return true;
-            }
-        }
-        return false;
+        return check(handler, fluid, depth, true);
     }
 
     /**
@@ -477,6 +499,7 @@ public final class FluidFilters {
     static void clearCache() {
         DIRECT.clear();
         LIST_TANKS.clear();
+        LIST_DISTINCT.clear();
         TanklessRouteTable.clearCache();
     }
 
