@@ -360,13 +360,13 @@ public final class FluidFilters {
                 // FluidTankList's entries are a final array: resolve them once per list.
                 FluidTank[] known = LIST_TANKS.get(handler);
                 if (known != null) {
-                    return known.length == 0 ? null : known;
+                    return known == UNREADABLE ? null : known;
                 }
                 if (LIST_TANKS.size() >= MAX_HANDLERS * 4) {
                     LIST_TANKS.clear();
                 }
                 FluidTank[] resolved = listTanks(handler);
-                LIST_TANKS.put(handler, resolved == null ? NO_TANKS : resolved);
+                LIST_TANKS.put(handler, resolved == null ? UNREADABLE : resolved);
                 return resolved;
             }
         } catch (Throwable t) {
@@ -375,7 +375,8 @@ public final class FluidFilters {
         return null;
     }
 
-    private static final FluidTank[] NO_TANKS = new FluidTank[0];
+    /** Marker for a tank list we cannot read (an empty list is a real answer: it takes nothing). */
+    private static final FluidTank[] UNREADABLE = new FluidTank[0];
     private static final Map<Object, FluidTank[]> LIST_TANKS = new WeakHashMap<>();
 
     @Nullable
@@ -411,9 +412,10 @@ public final class FluidFilters {
     /** Type level: some tank is empty or already holds this fluid. True when not understood. */
     static boolean typeMayAccept(@Nonnull IFluidHandler handler, @Nonnull FluidStack fluid, int depth) {
         FluidTank[] tanks = tanks(peel(handler), depth);
-        if (tanks == null || tanks.length == 0) {
+        if (tanks == null) {
             return true;
         }
+        // No tanks at all (e.g. the input side of a GT output hatch): fills always return 0.
         for (FluidTank t : tanks) {
             FluidStack in = t.getFluid();
             if (in == null ? fillableType(t, fluid) : in.isFluidEqual(fluid)) {
@@ -426,9 +428,10 @@ public final class FluidFilters {
     /** Room: some tank is empty, or holds this fluid below capacity. True when not understood. */
     static boolean hasRoom(@Nonnull IFluidHandler handler, @Nonnull FluidStack fluid, int depth) {
         FluidTank[] tanks = tanks(peel(handler), depth);
-        if (tanks == null || tanks.length == 0) {
+        if (tanks == null) {
             return true;
         }
+        // No tanks at all (e.g. the input side of a GT output hatch): fills always return 0.
         for (FluidTank t : tanks) {
             FluidStack in = t.getFluid();
             if (in == null ? fillableType(t, fluid) : in.isFluidEqual(fluid) && in.amount < t.getCapacity()) {
