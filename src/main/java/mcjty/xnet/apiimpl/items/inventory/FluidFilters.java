@@ -125,7 +125,15 @@ public final class FluidFilters {
             } else if (!directStaticPass(handler, fluid)) {
                 r = TYPE_REJECT;
             } else {
-                r = hasRoom(handler, fluid, 0) ? PASS : ROOM_REJECT;
+                IFluidHandler inner = peel(handler);
+                if (inner != handler && isTanklessPipe(inner)) {
+                    // A GT cover (e.g. a fluid filter) on the face of a SuSy tankless pipe: the cover
+                    // passed, so ask the pipe's routes.
+                    r = !TanklessRouteTable.mayAcceptType(inner, fluid) ? TYPE_REJECT
+                            : !TanklessRouteTable.canAccept(inner, fluid) ? ROOM_REJECT : PASS;
+                } else {
+                    r = hasRoom(handler, fluid, 0) ? PASS : ROOM_REJECT;
+                }
             }
             if (r == TYPE_REJECT) {
                 TYPE_REJECTS.incrementAndGet();
@@ -137,6 +145,11 @@ public final class FluidFilters {
             ERRORS.incrementAndGet();
             return PASS;
         }
+    }
+
+    /** A SuSy tankless pipe face, possibly behind GT cover wrappers (stats id "fluid_pipe"). */
+    public static boolean isTanklessDestination(@Nonnull IFluidHandler handler) {
+        return isTanklessPipe(handler) || isTanklessPipe(peel(handler));
     }
 
     public static boolean isTanklessPipe(@Nonnull IFluidHandler handler) {

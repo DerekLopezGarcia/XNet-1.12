@@ -390,7 +390,7 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                         FluidStack copy = stack.copy();
                         copy.amount = toinsert;
 
-                        boolean pipe = FluidFilters.isTanklessPipe(handler);
+                        boolean pipe = FluidFilters.isTanklessDestination(handler);
                         int pre = FluidFilters.precheck(handler, copy);
                         int filled;
                         if (pre != FluidFilters.PASS) {
@@ -617,7 +617,7 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
         if (c == null || c.handler == null) {
             return null;
         }
-        return FluidFilters.isTanklessPipe(c.handler) ? "fluid_pipe" : "fluid";
+        return FluidFilters.isTanklessDestination(c.handler) ? "fluid_pipe" : "fluid";
     }
 
     /** Ticks a "no fluid handler at this side" answer is kept (a block placed there shows up within 1 s). */
