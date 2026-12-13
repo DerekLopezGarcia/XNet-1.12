@@ -8,7 +8,9 @@
 //   /xnetpipestats start                      turn collection on (cheap counters only while on)
 //   /xnetpipestats reset                      clear the collected numbers
 //   /xnetpipestats dump [top] [items] [type]  top destinations by calls that did NOT skip
-//                                             type: gregtech_pipe (default), storagedrawers, generic, all
+//                                             type: gregtech_pipe (default), storagedrawers, generic,
+//                                                   fluid_pipe (SuSy tankless pipes, with their routes),
+//                                                   fluid (other fluid destinations), all
 //   /xnetpipestats stop                       turn collection off (numbers are kept until reset)
 //   /xnetpipestats status                     on/off + always-on counters of the handlers
 //
