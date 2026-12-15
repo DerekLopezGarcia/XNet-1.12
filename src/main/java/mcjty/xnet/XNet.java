@@ -6,6 +6,7 @@ import mcjty.lib.base.ModBase;
 import mcjty.lib.proxy.IProxy;
 import mcjty.xnet.api.IXNet;
 import mcjty.xnet.apiimpl.XNetApi;
+import mcjty.xnet.commands.CommandAudit;
 import mcjty.xnet.commands.CommandCheck;
 import mcjty.xnet.commands.CommandDump;
 import mcjty.xnet.commands.CommandRebuild;
@@ -69,6 +70,13 @@ public class XNet implements ModBase {
 //        event.registerServerCommand(new CommandGen());
         event.registerServerCommand(new CommandRebuild());
         event.registerServerCommand(new CommandCheck());
+        event.registerServerCommand(new CommandAudit());
+    }
+
+    @Mod.EventHandler
+    public void serverStopping(FMLServerStoppingEvent event) {
+        // A running conservation audit belongs to this server (or single player world).
+        mcjty.xnet.audit.AuditTracker.get().stop();
     }
 
     @Override

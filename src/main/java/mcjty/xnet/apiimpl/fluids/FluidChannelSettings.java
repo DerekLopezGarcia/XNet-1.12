@@ -1,5 +1,6 @@
 package mcjty.xnet.apiimpl.fluids;
 
+import mcjty.xnet.audit.TransferAudit;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import mcjty.lib.varia.WorldTools;
@@ -447,6 +448,24 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
 
 
     private void insertFluidReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted, @Nonnull FluidStack stack) {
+        int left = insertFluidRealLeft(context, inserted, stack);
+        if (left > 0) {
+            // Already drained from the source and accepted by the simulation, but no consumer
+            // took it for real: it is gone. Record it (rare path, see TransferAudit).
+            World world = context.getControllerWorld();
+            List<BlockPos> targets = new ArrayList<>();
+            for (Pair<SidedConsumer, FluidConnectorSettings> pair : inserted) {
+                BlockPos p = getCachedConsumerPos(context, pair.getKey().getConsumerId());
+                if (p != null) {
+                    targets.add(p.offset(pair.getKey().getSide()));
+                }
+            }
+            TransferAudit.fluidLeftover(world.provider.getDimension(), world.getTotalWorldTime(), stack, left, targets);
+        }
+    }
+
+    /** Real fill; returns how many mB of {@code stack} no consumer took. */
+    private int insertFluidRealLeft(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted, @Nonnull FluidStack stack) {
         int amount = stack.amount;
         World world = context.getControllerWorld();
         for (Pair<SidedConsumer, FluidConnectorSettings> pair : inserted) {
@@ -487,10 +506,11 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
                 roundRobinOffset = (roundRobinOffset+1) % fluidConsumers.size();
                 amount -= filled;
                 if (amount <= 0) {
-                    return;
+                    return 0;
                 }
             }
         }
+        return Math.max(amount, 0);
     }
 
 

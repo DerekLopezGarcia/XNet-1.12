@@ -14,6 +14,7 @@ import mcjty.xnet.apiimpl.EnumStringTranslators;
 import mcjty.xnet.api.keys.ConsumerId;
 import mcjty.xnet.api.keys.SidedConsumer;
 import mcjty.xnet.compat.RFToolsSupport;
+import mcjty.xnet.audit.TransferAudit;
 import mcjty.xnet.apiimpl.items.inventory.Fingerprints;
 import mcjty.xnet.apiimpl.items.inventory.GtItemPipeHandler;
 import mcjty.xnet.apiimpl.items.inventory.InsertDebugStats;
@@ -613,6 +614,30 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     }
 
     public void insertStackReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, ItemConnectorSettings>> inserted, @Nonnull ItemStack stack) {
+        ItemStack extracted = stack;
+        int left = insertStackRealLeft(context, inserted, stack);
+        if (left > 0) {
+            // The source already gave these items up and the simulation said they fit:
+            // nothing puts them back, so they are gone. Record it (rare path, see TransferAudit).
+            reportItemLeftover(context, inserted, extracted, left);
+        }
+    }
+
+    private void reportItemLeftover(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, ItemConnectorSettings>> inserted,
+                                    @Nonnull ItemStack extracted, int left) {
+        World world = context.getControllerWorld();
+        List<BlockPos> targets = new ArrayList<>();
+        for (Pair<SidedConsumer, ItemConnectorSettings> entry : inserted) {
+            BlockPos p = getCachedConsumerPos(context, entry.getKey().getConsumerId());
+            if (p != null) {
+                targets.add(p.offset(entry.getKey().getSide()));
+            }
+        }
+        TransferAudit.itemLeftover(world.provider.getDimension(), world.getTotalWorldTime(), extracted, left, targets);
+    }
+
+    /** Real insert; returns how many items of {@code stack} no consumer took. */
+    private int insertStackRealLeft(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, ItemConnectorSettings>> inserted, @Nonnull ItemStack stack) {
         int total = stack.getCount();
         World world = context.getControllerWorld();
         for (Pair<SidedConsumer, ItemConnectorSettings> entry : inserted) {
@@ -663,7 +688,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                     roundRobinOffset = (roundRobinOffset + 1) % itemConsumers.size();
                     total -= actuallyinserted;
                     if (total <= 0) {
-                        return;
+                        return 0;
                     }
                 }
 
@@ -706,11 +731,12 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                     roundRobinOffset = (roundRobinOffset + 1) % itemConsumers.size();
                     total -= actuallyinserted;
                     if (total <= 0) {
-                        return;
+                        return 0;
                     }
                 }
             }
         }
+        return Math.max(total, 0);
     }
 
     private int countItems(IItemHandler handler, Predicate<ItemStack> matcher) {
