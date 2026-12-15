@@ -488,15 +488,13 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
         return Math.max(filled, 0);
     }
 
-    public static final AtomicLong FLUID_RETURNED_TO_SOURCE = new AtomicLong();
-
     /**
      * The real half of a fluid transfer, one consumer at a time: ask each consumer the
      * simulation picked how much it takes now, drain only that, fill it. Two consumers that lead
      * to the same tank (duplicate routed connectors, two connectors or pipes into one machine)
      * were each promised the same room by the simulation; asking again stops the source from
-     * being drained for room that is not there. What a consumer still refuses goes back into the
-     * source; only if the source refuses it too is it lost (and reported).
+     * being drained for room that is not there. If the real fill still takes less, that is
+     * reported; nothing is pushed back into the source.
      */
     private void transferFluidReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted,
                                    @Nonnull IFluidHandler source, @Nullable FluidStack matcher, int amount) {
@@ -524,23 +522,15 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
             amount -= placed;
             int left = taken.amount - placed;
             if (left > 0) {
-                FluidStack back = taken.copy();
-                back.amount = left;
-                int returned = source.fill(back, true);
-                if (returned >= left) {
-                    FLUID_RETURNED_TO_SOURCE.addAndGet(left);
-                } else {
-                    if (returned > 0) {
-                        FLUID_RETURNED_TO_SOURCE.addAndGet(returned);
-                    }
-                    World world = context.getControllerWorld();
-                    List<BlockPos> targets = new ArrayList<>();
-                    BlockPos p = getCachedConsumerPos(context, pair.getKey().getConsumerId());
-                    if (p != null) {
-                        targets.add(p.offset(pair.getKey().getSide()));
-                    }
-                    TransferAudit.fluidLeftover(world.provider.getDimension(), world.getTotalWorldTime(), taken, left - returned, targets);
+                // The consumer took less than it said a moment ago: report it, never push it back
+                // into the source (that could dupe if a handler misreports).
+                World world = context.getControllerWorld();
+                List<BlockPos> targets = new ArrayList<>();
+                BlockPos p = getCachedConsumerPos(context, pair.getKey().getConsumerId());
+                if (p != null) {
+                    targets.add(p.offset(pair.getKey().getSide()));
                 }
+                TransferAudit.fluidLeftover(world.provider.getDimension(), world.getTotalWorldTime(), taken, left, targets);
             }
         }
     }

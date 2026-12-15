@@ -714,16 +714,13 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
         return Math.max(actuallyinserted, 0);
     }
 
-    public static final AtomicLong RETURNED_TO_SOURCE = new AtomicLong();
-
     /**
      * The real half of a transfer, one consumer at a time: for each consumer the simulation
      * picked, ask it again how much it takes now, extract only that from the source, insert it.
      * Asking again matters when two consumers lead to the same inventory (duplicate routed
      * connectors, two connectors or two GT pipes into one machine): the simulation counted that
-     * room once per consumer, but it is only there once. Anything a consumer still refuses after
-     * the extraction goes back into the source slot; only if the source refuses it too is it lost
-     * (and reported).
+     * room once per consumer, but it is only there once. The source never gives more than the
+     * consumer just said it takes; if the real insert still takes less, that is reported.
      */
     private void transferReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, ItemConnectorSettings>> inserted,
                               @Nonnull IItemHandler source, @Nonnull ItemConnectorSettings settings,
@@ -749,23 +746,15 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             if (taken.isEmpty()) {
                 return;
             }
-            int slot = index.get() % source.getSlots();
             int placed = insertInto(context, entry, taken, false);
             amount -= placed;
             int left = taken.getCount() - placed;
             if (left > 0) {
-                ItemStack back = taken.copy();
-                back.setCount(left);
-                back = source.insertItem(slot, back, false);
-                if (!back.isEmpty()) {
-                    back = ItemHandlerHelper.insertItem(source, back, false);
-                }
-                if (back.isEmpty()) {
-                    RETURNED_TO_SOURCE.addAndGet(left);
-                } else {
-                    List<Pair<SidedConsumer, ItemConnectorSettings>> one = Collections.singletonList(entry);
-                    reportItemLeftover(context, one, taken, back.getCount());
-                }
+                // The consumer took less than it said a moment ago (its simulate and real insert
+                // disagree). Nothing is pushed back into the source, to never risk a dupe: it is
+                // reported so the destination can be looked at.
+                List<Pair<SidedConsumer, ItemConnectorSettings>> one = Collections.singletonList(entry);
+                reportItemLeftover(context, one, taken, left);
             }
         }
     }

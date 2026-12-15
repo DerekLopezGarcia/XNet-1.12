@@ -81,9 +81,7 @@ public final class TransferAudit {
 
     public static String summary() {
         return "tripwire: item voids " + ITEM_LEFTOVER_EVENTS.get() + " events / " + ITEM_LEFTOVER_COUNT.get()
-                + " items, fluid voids " + FLUID_LEFTOVER_EVENTS.get() + " events / " + FLUID_LEFTOVER_MB.get() + " mB"
-                + "; put back into the source: " + mcjty.xnet.apiimpl.items.ItemChannelSettings.RETURNED_TO_SOURCE.get()
-                + " items, " + mcjty.xnet.apiimpl.fluids.FluidChannelSettings.FLUID_RETURNED_TO_SOURCE.get() + " mB";
+                + " items, fluid voids " + FLUID_LEFTOVER_EVENTS.get() + " events / " + FLUID_LEFTOVER_MB.get() + " mB";
     }
 
     public static synchronized void reset() {
@@ -92,7 +90,5 @@ public final class TransferAudit {
         FLUID_LEFTOVER_EVENTS.set(0);
         FLUID_LEFTOVER_MB.set(0);
         RECENT.clear();
-        mcjty.xnet.apiimpl.items.ItemChannelSettings.RETURNED_TO_SOURCE.set(0);
-        mcjty.xnet.apiimpl.fluids.FluidChannelSettings.FLUID_RETURNED_TO_SOURCE.set(0);
     }
 }
