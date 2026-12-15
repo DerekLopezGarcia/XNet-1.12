@@ -412,7 +412,7 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
                 int remaining = insertStackSimulate(inserted, context, stack);
                 if (!inserted.isEmpty()) {
                     if (context.checkAndConsumeRF(ConfigSetup.controllerOperationRFT.get())) {
-                        insertStackReal(context, inserted, fetchItem(handler, false, extractMatcher, settings.getStackMode(), settings.getExtractAmount(), toextract-remaining, index, startIdx));
+                        transferReal(context, inserted, handler, settings, extractMatcher, stack, toextract - remaining, index, startIdx);
                     }
                     break;
                 } else {
@@ -639,104 +639,135 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     /** Real insert; returns how many items of {@code stack} no consumer took. */
     private int insertStackRealLeft(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, ItemConnectorSettings>> inserted, @Nonnull ItemStack stack) {
         int total = stack.getCount();
-        World world = context.getControllerWorld();
         for (Pair<SidedConsumer, ItemConnectorSettings> entry : inserted) {
-            SidedConsumer consumer = entry.getKey();
-            BlockPos consumerPosition = getCachedConsumerPos(context, consumer.getConsumerId());
-            if (consumerPosition == null) {
+            if (total <= 0) {
+                return 0;
+            }
+            ItemStack part = stack.copy();
+            part.setCount(total);
+            total -= insertInto(context, entry, part, false);
+        }
+        return Math.max(total, 0);
+    }
+
+    /**
+     * Insert (or simulate inserting) {@code stack} into one consumer, honouring its filter and
+     * its count limit. Returns how many items it took. {@code stack} is not modified.
+     */
+    private int insertInto(@Nonnull IControllerContext context, @Nonnull Pair<SidedConsumer, ItemConnectorSettings> entry,
+                           @Nonnull ItemStack stack, boolean simulate) {
+        if (stack.isEmpty()) {
+            return 0;
+        }
+        World world = context.getControllerWorld();
+        SidedConsumer consumer = entry.getKey();
+        ItemConnectorSettings settings = entry.getValue();
+        if (!settings.getMatcher().test(stack)) {
+            return 0;
+        }
+        BlockPos consumerPosition = getCachedConsumerPos(context, consumer.getConsumerId());
+        if (consumerPosition == null) {
+            return 0;
+        }
+        BlockPos pos = consumerPosition.offset(consumer.getSide());
+        CachedHandler resolved = resolveTarget(world, consumer, pos, settings.getFacing());
+        if (resolved == null || resolved.te == null) {
+            return 0;
+        }
+        int toinsert = stack.getCount();
+        Integer count = settings.getCount();
+        ItemStack remaining;
+        if (ModSetup.rftools && resolved.storageScanner) {
+            TileEntity te = resolved.te;
+            if (count != null) {
+                int amount = RFToolsSupport.countItems(te, settings.getMatcher(), count);
+                toinsert = Math.min(toinsert, count - amount);
+            }
+            if (toinsert <= 0) {
+                return 0;
+            }
+            ItemStack part = stack.copy();
+            part.setCount(toinsert);
+            remaining = RFToolsSupport.insertItem(te, part, simulate);
+        } else {
+            IItemHandler handler = resolved.handler;
+            if (handler == null) {
+                return 0;
+            }
+            if (count != null) {
+                int amount = countItems(handler, settings.getMatcher());
+                toinsert = Math.min(toinsert, count - amount);
+            }
+            if (toinsert <= 0) {
+                return 0;
+            }
+            ItemStack part = stack.copy();
+            part.setCount(toinsert);
+            remaining = resolved.inventory.insert(handler, part, simulate);
+        }
+        int actuallyinserted = toinsert - (remaining == null ? 0 : remaining.getCount());
+        if (actuallyinserted > 0 && !simulate) {
+            REAL_INSERTS.incrementAndGet();
+            consumerChanged(consumer);
+            roundRobinOffset = (roundRobinOffset + 1) % itemConsumers.size();
+        }
+        return Math.max(actuallyinserted, 0);
+    }
+
+    public static final AtomicLong RETURNED_TO_SOURCE = new AtomicLong();
+
+    /**
+     * The real half of a transfer, one consumer at a time: for each consumer the simulation
+     * picked, ask it again how much it takes now, extract only that from the source, insert it.
+     * Asking again matters when two consumers lead to the same inventory (duplicate routed
+     * connectors, two connectors or two GT pipes into one machine): the simulation counted that
+     * room once per consumer, but it is only there once. Anything a consumer still refuses after
+     * the extraction goes back into the source slot; only if the source refuses it too is it lost
+     * (and reported).
+     */
+    private void transferReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, ItemConnectorSettings>> inserted,
+                              @Nonnull IItemHandler source, @Nonnull ItemConnectorSettings settings,
+                              @Nonnull Predicate<ItemStack> matcher, @Nonnull ItemStack planned, int amount,
+                              @Nonnull MInteger index, int startIdx) {
+        for (Pair<SidedConsumer, ItemConnectorSettings> entry : inserted) {
+            if (amount <= 0) {
+                return;
+            }
+            ItemStack offer = fetchItem(source, true, matcher, settings.getStackMode(), settings.getExtractAmount(), amount, index, startIdx);
+            // Only the item the simulation planned for: once its slot is empty, stop.
+            if (offer.isEmpty() || (!planned.isEmpty() && !ItemHandlerHelper.canItemStacksStack(offer, planned))) {
+                return;
+            }
+            if (planned.isEmpty()) {
+                planned = offer;
+            }
+            int fits = insertInto(context, entry, offer, true);
+            if (fits <= 0) {
                 continue;
             }
-            EnumFacing side = consumer.getSide();
-            ItemConnectorSettings settings = entry.getValue();
-            BlockPos pos = consumerPosition.offset(side);
-            CachedHandler resolved = resolveTarget(world, consumer, pos, settings.getFacing());
-            if (resolved == null || resolved.te == null) {
-                continue;
+            ItemStack taken = fetchItem(source, false, matcher, settings.getStackMode(), settings.getExtractAmount(), fits, index, startIdx);
+            if (taken.isEmpty()) {
+                return;
             }
-            if (ModSetup.rftools && resolved.storageScanner) {
-                TileEntity te = resolved.te;
-                int toinsert = total;
-                Integer count = settings.getCount();
-                if (count != null) {
-                    int amount = RFToolsSupport.countItems(te, settings.getMatcher(), count);
-                    int caninsert = count - amount;
-                    if (caninsert <= 0) {
-                        continue;
-                    }
-                    toinsert = Math.min(toinsert, caninsert);
-                    stack = stack.copy();
-                    if (toinsert <= 0) {
-                        stack.setCount(0);
-                    } else {
-                        stack.setCount(toinsert);
-                    }
+            int slot = index.get() % source.getSlots();
+            int placed = insertInto(context, entry, taken, false);
+            amount -= placed;
+            int left = taken.getCount() - placed;
+            if (left > 0) {
+                ItemStack back = taken.copy();
+                back.setCount(left);
+                back = source.insertItem(slot, back, false);
+                if (!back.isEmpty()) {
+                    back = ItemHandlerHelper.insertItem(source, back, false);
                 }
-                ItemStack remaining = RFToolsSupport.insertItem(te, stack, false);
-                int actuallyinserted = toinsert - remaining.getCount();
-                if (count == null) {
-                    // If we are not using a count then we restore 'stack' here as that is what
-                    // we actually have to keep inserting until it is empty. If we are using a count
-                    // then we don't do this as we don't want to risk stack getting null (on 1.10.2)
-                    // from the insertItem() and then not being able to set stacksize a few lines
-                    // above this
-                    stack = remaining;
-                }
-
-                if (actuallyinserted > 0) {
-                    REAL_INSERTS.incrementAndGet();
-                    consumerChanged(consumer);
-                    roundRobinOffset = (roundRobinOffset + 1) % itemConsumers.size();
-                    total -= actuallyinserted;
-                    if (total <= 0) {
-                        return 0;
-                    }
-                }
-
-            } else {
-                IItemHandler handler = resolved.handler;
-                if (handler == null) {
-                    continue;
-                }
-
-                int toinsert = total;
-                Integer count = settings.getCount();
-                if (count != null) {
-                    int amount = countItems(handler, settings.getMatcher());
-                    int caninsert = count - amount;
-                    if (caninsert <= 0) {
-                        continue;
-                    }
-                    toinsert = Math.min(toinsert, caninsert);
-                    stack = stack.copy();
-                    if (toinsert <= 0) {
-                        stack.setCount(0);
-                    } else {
-                        stack.setCount(toinsert);
-                    }
-                }
-                ItemStack remaining = resolved.inventory.insert(handler, stack, false);
-                int actuallyinserted = toinsert - remaining.getCount();
-                if (count == null) {
-                    // If we are not using a count then we restore 'stack' here as that is what
-                    // we actually have to keep inserting until it is empty. If we are using a count
-                    // then we don't do this as we don't want to risk stack getting null (on 1.10.2)
-                    // from the insertItem() and then not being able to set stacksize a few lines
-                    // above this
-                    stack = remaining;
-                }
-
-                if (actuallyinserted > 0) {
-                    REAL_INSERTS.incrementAndGet();
-                    consumerChanged(consumer);
-                    roundRobinOffset = (roundRobinOffset + 1) % itemConsumers.size();
-                    total -= actuallyinserted;
-                    if (total <= 0) {
-                        return 0;
-                    }
+                if (back.isEmpty()) {
+                    RETURNED_TO_SOURCE.addAndGet(left);
+                } else {
+                    List<Pair<SidedConsumer, ItemConnectorSettings>> one = Collections.singletonList(entry);
+                    reportItemLeftover(context, one, taken, back.getCount());
                 }
             }
         }
-        return Math.max(total, 0);
     }
 
     private int countItems(IItemHandler handler, Predicate<ItemStack> matcher) {
@@ -785,6 +816,15 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
     }
 
 
+    private static <S> boolean containsConsumer(List<Pair<SidedConsumer, S>> list, SidedConsumer key) {
+        for (Pair<SidedConsumer, S> p : list) {
+            if (p.getKey().equals(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void updateCache(int channel, IControllerContext context) {
         if (itemExtractors == null) {
             handlerCache.clear();
@@ -804,7 +844,8 @@ public class ItemChannelSettings extends DefaultChannelSettings implements IChan
             connectors = context.getRoutedConnectors(channel);
             for (Map.Entry<SidedConsumer, IConnectorSettings> entry : connectors.entrySet()) {
                 ItemConnectorSettings con = (ItemConnectorSettings) entry.getValue();
-                if (con.getItemMode() == ItemConnectorSettings.ItemMode.INS) {
+                // A router can hand back this controller's own connectors: count each consumer once.
+                if (con.getItemMode() == ItemConnectorSettings.ItemMode.INS && !containsConsumer(itemConsumers, entry.getKey())) {
                     itemConsumers.add(Pair.of(entry.getKey(), con));
                 }
             }

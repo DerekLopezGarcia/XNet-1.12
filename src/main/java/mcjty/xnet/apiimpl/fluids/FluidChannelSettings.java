@@ -262,11 +262,7 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
             }
         } while (remaining > 0);
         if (context.checkAndConsumeRF(ConfigSetup.controllerOperationRFT.get())) {
-            FluidStack stack = fetchFluid(handler, false, matcher, toextract);
-            if (stack == null) {
-                throw new NullPointerException(handler.getClass().getName() + " misbehaved! handler.drain(" + toextract + ", true) returned null, even though handler.drain(" + toextract + ", false) did not");
-            }
-            insertFluidReal(context, inserted, stack);
+            transferFluidReal(context, inserted, handler, matcher, toextract);
         }
         return true;
     }
@@ -447,73 +443,116 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
     }
 
 
-    private void insertFluidReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted, @Nonnull FluidStack stack) {
-        int left = insertFluidRealLeft(context, inserted, stack);
-        if (left > 0) {
-            // Already drained from the source and accepted by the simulation, but no consumer
-            // took it for real: it is gone. Record it (rare path, see TransferAudit).
-            World world = context.getControllerWorld();
-            List<BlockPos> targets = new ArrayList<>();
-            for (Pair<SidedConsumer, FluidConnectorSettings> pair : inserted) {
-                BlockPos p = getCachedConsumerPos(context, pair.getKey().getConsumerId());
-                if (p != null) {
-                    targets.add(p.offset(pair.getKey().getSide()));
-                }
-            }
-            TransferAudit.fluidLeftover(world.provider.getDimension(), world.getTotalWorldTime(), stack, left, targets);
+    /**
+     * Fill (or simulate filling) one consumer with {@code stack}, honouring its filter, rate and
+     * min/max. Returns the mB it took. {@code stack} is not modified.
+     */
+    private int fillInto(@Nonnull IControllerContext context, @Nonnull Pair<SidedConsumer, FluidConnectorSettings> pair,
+                         @Nonnull FluidStack stack, boolean simulate) {
+        if (stack.amount <= 0) {
+            return 0;
         }
+        SidedConsumer consumer = pair.getKey();
+        FluidConnectorSettings settings = pair.getValue();
+        FluidStack consumerMatcher = settings.getMatcher();
+        if (consumerMatcher != null && !consumerMatcher.equals(stack)) {
+            return 0;
+        }
+        BlockPos consumerPosition = getCachedConsumerPos(context, consumer.getConsumerId());
+        if (consumerPosition == null) {
+            return 0;
+        }
+        BlockPos pos = consumerPosition.offset(consumer.getSide());
+        IFluidHandler handler = resolveFluidHandler(context.getControllerWorld(), consumer, pos, settings.getFacing());
+        if (handler == null) {
+            return 0;
+        }
+        int toinsert = Math.min(settings.getRate(), stack.amount);
+        Integer count = settings.getMinmax();
+        if (count != null) {
+            // Without a filter, min/max applies to the fluid being inserted, not to the total.
+            int a = countFluid(handler, consumerMatcher != null ? consumerMatcher : stack);
+            toinsert = Math.min(toinsert, count - a);
+        }
+        if (toinsert <= 0) {
+            return 0;
+        }
+        FluidStack copy = stack.copy();
+        copy.amount = toinsert;
+        int filled = handler.fill(copy, !simulate);
+        if (filled > 0 && !simulate) {
+            FLUID_REAL_FILLS.incrementAndGet();
+            consumerFilled(consumer);
+            roundRobinOffset = (roundRobinOffset+1) % fluidConsumers.size();
+        }
+        return Math.max(filled, 0);
     }
 
-    /** Real fill; returns how many mB of {@code stack} no consumer took. */
-    private int insertFluidRealLeft(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted, @Nonnull FluidStack stack) {
-        int amount = stack.amount;
-        World world = context.getControllerWorld();
+    public static final AtomicLong FLUID_RETURNED_TO_SOURCE = new AtomicLong();
+
+    /**
+     * The real half of a fluid transfer, one consumer at a time: ask each consumer the
+     * simulation picked how much it takes now, drain only that, fill it. Two consumers that lead
+     * to the same tank (duplicate routed connectors, two connectors or pipes into one machine)
+     * were each promised the same room by the simulation; asking again stops the source from
+     * being drained for room that is not there. What a consumer still refuses goes back into the
+     * source; only if the source refuses it too is it lost (and reported).
+     */
+    private void transferFluidReal(@Nonnull IControllerContext context, @Nonnull List<Pair<SidedConsumer, FluidConnectorSettings>> inserted,
+                                   @Nonnull IFluidHandler source, @Nullable FluidStack matcher, int amount) {
         for (Pair<SidedConsumer, FluidConnectorSettings> pair : inserted) {
-            SidedConsumer consumer = pair.getKey();
-            BlockPos consumerPosition = getCachedConsumerPos(context, consumer.getConsumerId());
-            if (consumerPosition == null) {
+            if (amount <= 0) {
+                return;
+            }
+            FluidStack offer = fetchFluid(source, true, matcher, amount);
+            if (offer == null || offer.amount <= 0) {
+                return;
+            }
+            if (matcher == null) {
+                // Keep draining the fluid the simulation planned for, not whatever comes first now.
+                matcher = offer;
+            }
+            int fits = fillInto(context, pair, offer, true);
+            if (fits <= 0) {
                 continue;
             }
-            EnumFacing side = consumer.getSide();
-            FluidConnectorSettings settings = pair.getValue();
-            BlockPos pos = consumerPosition.offset(side);
-            IFluidHandler handler = resolveFluidHandler(world, consumer, pos, settings.getFacing());
-            if (handler == null) {
-                continue;
+            FluidStack taken = fetchFluid(source, false, matcher, fits);
+            if (taken == null || taken.amount <= 0) {
+                return;
             }
-
-            int toinsert = Math.min(settings.getRate(), amount);
-
-            Integer count = settings.getMinmax();
-            if (count != null) {
-                // Without a filter, min/max applies to the fluid being inserted, not to the total.
-                FluidStack consumerMatcher = settings.getMatcher();
-                int a = countFluid(handler, consumerMatcher != null ? consumerMatcher : stack);
-                int caninsert = count-a;
-                if (caninsert <= 0) {
-                    continue;
-                }
-                toinsert = Math.min(toinsert, caninsert);
-            }
-
-            FluidStack copy = stack.copy();
-            copy.amount = toinsert;
-
-            int filled = handler.fill(copy, true);
-            if (filled > 0) {
-                FLUID_REAL_FILLS.incrementAndGet();
-                consumerFilled(consumer);
-                roundRobinOffset = (roundRobinOffset+1) % fluidConsumers.size();
-                amount -= filled;
-                if (amount <= 0) {
-                    return 0;
+            int placed = fillInto(context, pair, taken, false);
+            amount -= placed;
+            int left = taken.amount - placed;
+            if (left > 0) {
+                FluidStack back = taken.copy();
+                back.amount = left;
+                int returned = source.fill(back, true);
+                if (returned >= left) {
+                    FLUID_RETURNED_TO_SOURCE.addAndGet(left);
+                } else {
+                    if (returned > 0) {
+                        FLUID_RETURNED_TO_SOURCE.addAndGet(returned);
+                    }
+                    World world = context.getControllerWorld();
+                    List<BlockPos> targets = new ArrayList<>();
+                    BlockPos p = getCachedConsumerPos(context, pair.getKey().getConsumerId());
+                    if (p != null) {
+                        targets.add(p.offset(pair.getKey().getSide()));
+                    }
+                    TransferAudit.fluidLeftover(world.provider.getDimension(), world.getTotalWorldTime(), taken, left - returned, targets);
                 }
             }
         }
-        return Math.max(amount, 0);
     }
 
-
+    private static boolean containsConsumer(List<Pair<SidedConsumer, FluidConnectorSettings>> list, SidedConsumer key) {
+        for (Pair<SidedConsumer, FluidConnectorSettings> p : list) {
+            if (p.getKey().equals(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     private void updateCache(int channel, IControllerContext context) {
         if (fluidExtractors == null) {
@@ -535,7 +574,8 @@ public class FluidChannelSettings extends DefaultChannelSettings implements ICha
             connectors = context.getRoutedConnectors(channel);
             for (Map.Entry<SidedConsumer, IConnectorSettings> entry : connectors.entrySet()) {
                 FluidConnectorSettings con = (FluidConnectorSettings) entry.getValue();
-                if (con.getFluidMode() == FluidConnectorSettings.FluidMode.INS) {
+                // A router can hand back this controller's own connectors: count each consumer once.
+                if (con.getFluidMode() == FluidConnectorSettings.FluidMode.INS && !containsConsumer(fluidConsumers, entry.getKey())) {
                     fluidConsumers.add(Pair.of(entry.getKey(), con));
                 }
             }
